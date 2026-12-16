@@ -2,11 +2,19 @@
 #include "skinchanger.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <vector>
 
+#include "../core/log.hpp"
 #include "../game/entity.hpp"
+#include "../game/globals.hpp"
 #include "../game/paintkits.hpp"
 #include "../process/memory.hpp"
 #include "../process/offsets.hpp"
+#include "../process/signatures.hpp"
+#include <mutex>
 
 namespace {
 
@@ -17,115 +25,77 @@ constexpr uintptr_t kVectorSize = 0x00;
 constexpr uintptr_t kVectorData = 0x08;
 
 // The client re-syncs econ data on round start, respawn and pickup, and there is
-// no callback for any of that from outside. Re-writing on a slow cadence heals
-// it without turning the reader into a busy loop.
-constexpr auto kRewriteEvery = std::chrono::milliseconds(100);
+// no callback for any of that from outside. Comparing the live fields on this
+// cadence heals it without turning the reader into a busy loop.
+constexpr auto kPollEvery = std::chrono::milliseconds(100);
+constexpr auto kRegenEvery = std::chrono::milliseconds(80);
 
-uintptr_t item_view(uintptr_t weapon) {
-    const uintptr_t attr = g_mem.read<uintptr_t>(weapon + offsets::econ::m_AttributeManager);
-    if (!attr) return 0;
+// RegenerateWeaponSkins signature and patch geometry (verified against the
+// 2026-07 client.dll; build 14201 carries the same prologue and compare).
+constexpr const char* kRegenPattern =
+    "48 83 EC ? E8 ? ? ? ? 48 85 C0 0F 84 ? ? ? ? 48 8B 10";
+constexpr uintptr_t kRegenCompareOffset = 0x50;  // 83 BB A8 0A 00 00 00 = cmp dword [rbx+0AA8h], 0
+constexpr uint16_t  kRegenCompareOpcode = 0xBB83;
+constexpr uintptr_t kRegenWordOffset    = 0x52;
+constexpr uint16_t  kRegenOriginalWord  = 0x0AA8;
+constexpr int       kMaxRegenMisses     = 5;
 
-    return attr + offsets::econ_item::m_Item;
+constexpr const char* kSetModelPattern =
+    "40 53 48 83 EC 20 48 8B D9 4C 8B C2 48 8B 0D ? ? ? ? 48 8D 54 24 40 48 8B 01 "
+    "FF 50 60 48 8B 54 24 40 48 8B CB E8 ? ? ? ? 48 83 C4 20 5B C3";
+
+constexpr const char* kLegacyConVar = "weapon_skin_force_legacy";
+constexpr const char* kLegacyRegisterPattern = "48 8D 15 ? ? ? ? 48 8D 0D ? ? ? ? E8";
+constexpr uintptr_t kConVarRefDataOffset = 0x8;
+constexpr uintptr_t kConVarValueOffset   = 0x58;   // 88
+constexpr int       kForceLegacyPerPaintKit = 2;
+
+constexpr uint64_t kClientsideItemId = 0xFFFFFFFFFFFFFFFFull;
+constexpr uint32_t kDreamAccountId   = 0x1337BEEFu;
+
+constexpr int kKnifeDefCT = 42;
+constexpr int kKnifeDefT  = 59;
+constexpr int kKnifeMin   = 500;
+constexpr int kKnifeMax   = 599;
+
+constexpr size_t kAttrBlockSize = 3 * offsets::attr_list::kAttributeSize;  // paint / seed / wear
+
+struct AttrHead {
+    int32_t  size{ 0 };
+    uint64_t elements{ 0 };
+    uint32_t marker{ 0 };
+};
+
+inline uintptr_t item_view(uintptr_t weapon) {
+    // C_AttributeContainer is embedded in C_EconEntity; m_Item is its inline
+    // C_EconItemView. Never dereference m_AttributeManager as a pointer.
+    return weapon + offsets::econ::m_AttributeManager + offsets::econ_item::m_Item;
 }
 
-// The definition index an econ entity's item view reports, or 0 when the entity
-// has no readable attribute container. Used as a validity gate before touching
-// anything that might not be an econ entity.
-int econ_def_of(uintptr_t entity) {
-    if (!entity) return 0;
-
-    const uintptr_t attr = g_mem.read<uintptr_t>(entity + offsets::econ::m_AttributeManager);
-    if (!attr) return 0;
-
-    return static_cast<int>(
-        g_mem.read<uint16_t>(attr + offsets::econ_item::m_Item +
-                             offsets::econ_item::m_iItemDefinitionIndex));
+inline uintptr_t attr_head_addr(uintptr_t item) {
+    return item + offsets::econ_item::m_AttributeList + offsets::attr_list::m_Attributes;
 }
 
-// The first-person model hangs off the world weapon as a separate graph. It only
-// carries fallback attributes when it is itself an econ entity — a plain
-// C_BaseAnimGraph has no attribute container at 0x1290, and writing an econ
-// offset into it would land in its animation state. Gate on the item definition
-// matching the world weapon, so the write only happens on a real econ copy.
-uintptr_t viewmodel_of(uintptr_t weapon, int def) {
-    if (!weapon || def <= 0) return 0;
-
-    const uint32_t handle =
-        g_mem.read<uint32_t>(weapon + offsets::econ::m_hViewmodelAttachment);
-    if (!handle) return 0;
-
-    const uintptr_t vm = entity_list::resolve_handle(entity_list::list_root(), handle);
-    if (!vm || vm == weapon) return 0;
-
-    return econ_def_of(vm) == def ? vm : 0;
-}
-
-// Paint one weapon and, when it exists, its first-person twin.
-void write_kit(uintptr_t weapon, int def, int kit) {
-    if (!weapon) return;
-
+int econ_def_of(uintptr_t weapon) {
+    if (!weapon) return 0;
     const uintptr_t item = item_view(weapon);
-    if (!item) return;
-
-    // The fallback block lives on C_EconEntity, not on the item view inside its
-    // attribute container — writing it off `item` lands 0x12E0 bytes past the
-    // entity into unrelated memory.
-    g_mem.write<int>(weapon + offsets::econ::m_nFallbackPaintKit, kit);
-    g_mem.write<int>(weapon + offsets::econ::m_nFallbackSeed,     g_skincfg.seed);
-    g_mem.write<float>(weapon + offsets::econ::m_flFallbackWear,  g_skincfg.wear);
-
-    g_mem.write<int>(weapon + offsets::econ::m_nFallbackStatTrak,
-                     g_skincfg.stat_trak >= 0 ? g_skincfg.stat_trak : -1);
-
-    g_mem.write<int>(item + offsets::econ_item::m_iEntityQuality, g_skincfg.entity_quality);
-
-    // Item id high = -1 marks the item as clientside, which is what makes the
-    // client read the fallback block instead of the inventory item. Without it
-    // the fallback paint is written and then ignored.
-    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, 0xFFFFFFFFu);
-
-    const uintptr_t vm = viewmodel_of(weapon, def);
-    if (!vm) return;
-
-    const uintptr_t vm_item = item_view(vm);
-    if (!vm_item) return;
-
-    g_mem.write<int>(vm + offsets::econ::m_nFallbackPaintKit, kit);
-    g_mem.write<int>(vm + offsets::econ::m_nFallbackSeed,     g_skincfg.seed);
-    g_mem.write<float>(vm + offsets::econ::m_flFallbackWear,  g_skincfg.wear);
-    g_mem.write<int>(vm + offsets::econ_item::m_iEntityQuality, g_skincfg.entity_quality);
-    g_mem.write<uint32_t>(vm_item + offsets::econ_item::m_iItemIDHigh, 0xFFFFFFFFu);
+    uint16_t def = 0;
+    if (!g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, def)) return 0;
+    return static_cast<int>(def);
 }
 
-// Back to the inventory item: paint cleared, id high returned to 0.
-void clear_kit(uintptr_t weapon, int def) {
-    if (!weapon) return;
-
-    const uintptr_t item = item_view(weapon);
-    if (!item) return;
-
-    g_mem.write<int>(weapon + offsets::econ::m_nFallbackPaintKit, 0);
-    g_mem.write<int>(weapon + offsets::econ::m_nFallbackSeed,     0);
-    g_mem.write<float>(weapon + offsets::econ::m_flFallbackWear,  0.f);
-    g_mem.write<int>(weapon + offsets::econ::m_nFallbackStatTrak, -1);
-
-    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, 0u);
-
-    const uintptr_t vm = viewmodel_of(weapon, def);
-    if (!vm) return;
-
-    const uintptr_t vm_item = item_view(vm);
-    if (!vm_item) return;
-
-    g_mem.write<int>(vm + offsets::econ::m_nFallbackPaintKit, 0);
-    g_mem.write<int>(vm + offsets::econ::m_nFallbackSeed,     0);
-    g_mem.write<float>(vm + offsets::econ::m_flFallbackWear,  0.f);
-    g_mem.write<uint32_t>(vm_item + offsets::econ_item::m_iItemIDHigh, 0u);
+bool is_knife(int def) {
+    return def == kKnifeDefCT || def == kKnifeDefT || (def >= kKnifeMin && def <= kKnifeMax);
 }
 
-// A kit only renders on the weapons its line in res/paintkits.txt lists. A
-// global default applied to the wrong gun shows as a purple checker, so it is
-// dropped instead.
+// Quality is derived, not chosen: a StatTrak counter means Strange (9), a melee
+// definition means Unusual (3), everything else Unique (4).
+int fallback_quality(int def, int stat_trak) {
+    if (stat_trak >= 0) return 9;
+    if (def == kKnifeDefCT || def == kKnifeDefT || (def >= kKnifeMin && def <= 526)) return 3;
+    return 4;
+}
+
 bool kit_fits(int kit, int def) {
     for (int i = 0, n = paintkits::count(); i < n; ++i) {
         if (paintkits::id_at(i) != kit) continue;
@@ -134,112 +104,1044 @@ bool kit_fits(int kit, int def) {
     return true;   // not in the table: let the game decide
 }
 
+bool read_head(uintptr_t item, AttrHead& out) {
+    const uintptr_t h = attr_head_addr(item);
+    if (!g_mem.read(h + offsets::attr_list::kSize, out.size)) return false;
+    if (!g_mem.read(h + offsets::attr_list::kElements, out.elements)) return false;
+    if (!g_mem.read(h + offsets::attr_list::kAllocMarker, out.marker)) return false;
+    return true;
+}
+
+// Builds the three CEconItemAttribute entries (size 0x48 each) that make up the
+// paint kit / seed / wear vector. Padding stays zero; defs sit at +0x30, value
+// at +0x34 and initial value at +0x38.
+void build_attr_block(uint8_t (&buf)[kAttrBlockSize], uint64_t vtable, int kit, int seed, float wear) {
+    std::memset(buf, 0, sizeof(buf));
+
+    const uint16_t defs[3]{ static_cast<uint16_t>(offsets::attr_list::kAttrPaintKit),
+                            static_cast<uint16_t>(offsets::attr_list::kAttrSeed),
+                            static_cast<uint16_t>(offsets::attr_list::kAttrWear) };
+    const float values[3]{ static_cast<float>(kit), static_cast<float>(seed), wear };
+
+    for (int i = 0; i < 3; ++i) {
+        const size_t off = static_cast<size_t>(i) * offsets::attr_list::kAttributeSize;
+        std::memcpy(buf + off, &vtable, sizeof(vtable));
+        std::memcpy(buf + off + offsets::attr_list::kAttributeDefIndex, &defs[i], sizeof(uint16_t));
+        std::memcpy(buf + off + offsets::attr_list::kAttributeValue, &values[i], sizeof(float));
+        std::memcpy(buf + off + offsets::attr_list::kAttributeInitial, &values[i], sizeof(float));
+    }
+}
+
+void put_u64(std::vector<uint8_t>& out, uint64_t v) {
+    uint8_t b[8];
+    std::memcpy(b, &v, sizeof(b));
+    out.insert(out.end(), b, b + sizeof(b));
+}
+
+void put_u32(std::vector<uint8_t>& out, uint32_t v) {
+    uint8_t b[4];
+    std::memcpy(b, &v, sizeof(b));
+    out.insert(out.end(), b, b + sizeof(b));
+}
+
+// IMAGE-relative call stub for ModelSwap: calls itemView->vtable[16]() to get
+// the item definition, then definition->vtable[7]() for its model path, then
+// CBaseModelEntity::SetModel(weapon, modelPath). Two null checks skip the call
+// when the definition has no model; stack stays 16-byte aligned for both calls.
+std::vector<uint8_t> build_model_stub(uintptr_t weapon, uintptr_t item, uintptr_t set_model) {
+    std::vector<uint8_t> c;
+    c.reserve(72);
+
+    c.insert(c.end(), { 0x48, 0x83, 0xEC, 0x28 });  // sub rsp, 28h
+    c.insert(c.end(), { 0x48, 0xB9 });              // mov rcx, item
+    put_u64(c, item);
+    c.insert(c.end(), { 0x48, 0x8B, 0x01 });        // mov rax, [rcx]
+    c.insert(c.end(), { 0xFF, 0x90 });              // call qword ptr [rax+disp32]
+    put_u32(c, 16u * 8u);
+    c.insert(c.end(), { 0x48, 0x85, 0xC0 });        // test rax, rax
+    c.insert(c.end(), { 0x74, 0x27 });              // jz done (39 bytes ahead)
+    c.insert(c.end(), { 0x48, 0x8B, 0xC8 });        // mov rcx, rax
+    c.insert(c.end(), { 0x48, 0x8B, 0x01 });        // mov rax, [rcx]
+    c.insert(c.end(), { 0xFF, 0x50, 0x38 });        // call qword ptr [rax+38h]
+    c.insert(c.end(), { 0x48, 0x85, 0xC0 });        // test rax, rax
+    c.insert(c.end(), { 0x74, 0x19 });              // jz done (25 bytes ahead)
+    c.insert(c.end(), { 0x48, 0x8B, 0xD0 });        // mov rdx, rax
+    c.insert(c.end(), { 0x48, 0xB9 });              // mov rcx, weapon
+    put_u64(c, weapon);
+    c.insert(c.end(), { 0x48, 0xB8 });              // mov rax, setModel
+    put_u64(c, set_model);
+    c.insert(c.end(), { 0xFF, 0xD0 });              // call rax
+    c.insert(c.end(), { 0x48, 0x83, 0xC4, 0x28 });  // add rsp, 28h
+    c.insert(c.end(), { 0xC3 });                    // ret
+    return c;
+}
+
+uintptr_t rip_target(uintptr_t instr, size_t disp_offset, size_t instr_len) {
+    int32_t disp = 0;
+    if (!g_mem.read(instr + disp_offset, disp)) return 0;
+    return instr + instr_len + static_cast<intptr_t>(disp);
+}
+
 } // namespace
 
 int SkinChanger::resolve_kit(int def_index) const {
-    const auto it = g_skincfg.per_weapon.find(def_index);
-    if (it != g_skincfg.per_weapon.end()) return it->second;
-    return g_skincfg.paint_kit;
+    const auto it = m_cfg.per_weapon.find(def_index);
+    if (it != m_cfg.per_weapon.end()) return it->second;
+    return m_cfg.paint_kit;
 }
 
-int SkinChanger::def_of(uintptr_t weapon) const {
-    const uintptr_t item = item_view(weapon);
-    if (!item) return 0;
+void SkinChanger::gather_weapons(const LocalPlayer& local, std::vector<WeaponRef>& out) const {
+    out.clear();
 
-    return static_cast<int>(
-        g_mem.read<uint16_t>(item + offsets::econ_item::m_iItemDefinitionIndex));
-}
-
-void SkinChanger::for_each_weapon(const LocalPlayer& local,
-                                  const std::function<void(uintptr_t, int)>& fn) {
     const uintptr_t pawn   = local.pawn();
     const uintptr_t active = local.entity().weapon();
 
-    if (active) {
-        const int def = def_of(active);
-        if (def > 0) fn(active, def);
-    }
+    const auto add = [&out](uintptr_t weapon) {
+        if (!weapon) return;
+        for (const WeaponRef& existing : out) {
+            if (existing.weapon == weapon) return;
+        }
+        const int def = econ_def_of(weapon);
+        if (def > 0) out.push_back({ weapon, def });
+    };
+
+    add(active);
 
     const uintptr_t services = pawn
         ? g_mem.read<uintptr_t>(pawn + offsets::player_pawn::m_pWeaponServices)
         : 0;
     if (!services) return;
 
-    const int count = std::clamp(g_mem.read<int>(services + kVectorSize), 0, kMaxRoster);
-    const uintptr_t data = g_mem.read<uintptr_t>(services + kVectorData);
+    const uintptr_t vec = services + offsets::weapon_services::m_hMyWeapons;
+    const int count = std::clamp(g_mem.read<int>(vec + kVectorSize), 0, kMaxRoster);
+    const uintptr_t data = g_mem.read<uintptr_t>(vec + kVectorData);
     if (count <= 0 || !data) return;
 
+    const uintptr_t root = entity_list::list_root();
     for (int i = 0; i < count; ++i) {
         const uint32_t handle = g_mem.read<uint32_t>(data + static_cast<uintptr_t>(i) * 4);
         if (!handle) continue;
-
-        const uintptr_t weapon = entity_list::resolve_handle(
-            entity_list::list_root(), handle);
-        if (!weapon || weapon == active) continue;
-
-        const int def = def_of(weapon);
-        if (def > 0) fn(weapon, def);
+        add(entity_list::resolve_handle(root, handle));
     }
 }
 
-void SkinChanger::apply_one(uintptr_t weapon, int def, int kit) {
-    write_kit(weapon, def, kit);
+void SkinChanger::reset_process_state() {
+    // Old process or old client.dll image: every pointer and patch flag below
+    // belongs to a world that no longer exists. Never write during a reset.
+    m_client_size = 0;
+
+    m_regen = 0;
+    m_regen_patched = false;
+    m_regen_misses = 0;
+    m_regen_gave_up = false;
+    m_warned_regen_patch = false;
+    m_last_regen_try = std::chrono::steady_clock::time_point{};
+
+    m_setmodel_done = false;
+    m_setmodel = 0;
+
+    m_legacy_done = false;
+    m_legacy_value = 0;
+    m_legacy_original = 0;
+    m_legacy_overridden = false;
+
+    m_attr_vtable = 0;
+    m_applied.clear();
+
+    m_regen_pending = false;
+    m_last_regen = std::chrono::steady_clock::time_point{};
+    m_last_poll = std::chrono::steady_clock::time_point{};
+    m_have_poll = false;
+    m_warned_regen_call = false;
 }
 
-void SkinChanger::restore_one(uintptr_t weapon, int def) {
-    clear_kit(weapon, def);
+bool SkinChanger::ensure_regen_patch() {
+    if (m_regen_patched) return true;
+    if (m_regen_gave_up) return false;
+    if (!g_client || m_client_size == 0) return false;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (m_last_regen_try != std::chrono::steady_clock::time_point{} &&
+        now - m_last_regen_try < std::chrono::seconds(1)) {
+        return false;
+    }
+    m_last_regen_try = now;
+
+    if (m_regen == 0) {
+        if (m_regen_misses >= kMaxRegenMisses) {
+            m_regen_gave_up = true;
+            logx::warn("[skin] RegenerateWeaponSkins not found after %d scans - skins off until game restart",
+                       m_regen_misses);
+            return false;
+        }
+
+        const sig::Match hit = sig::find(g_client, m_client_size, sig::Pattern::parse(kRegenPattern));
+        if (!hit.ok) {
+            ++m_regen_misses;
+            if (m_regen_misses >= kMaxRegenMisses) {
+                m_regen_gave_up = true;
+                logx::warn("[skin] RegenerateWeaponSkins not found after %d scans - skins off until game restart",
+                           m_regen_misses);
+            } else {
+                logx::info("[skin] RegenerateWeaponSkins scan missed (%d/%d)", m_regen_misses, kMaxRegenMisses);
+            }
+            return false;
+        }
+        m_regen = hit.address;
+    }
+
+    const uint16_t target_word = static_cast<uint16_t>(
+        offsets::econ::m_AttributeManager + offsets::econ_item::m_Item +
+        offsets::econ_item::m_AttributeList + offsets::attr_list::m_Attributes);
+
+    uint16_t opcode = 0;
+    uint16_t word = 0;
+    if (!g_mem.read(m_regen + kRegenCompareOffset, opcode) ||
+        !g_mem.read(m_regen + kRegenWordOffset, word)) {
+        ++m_regen_misses;
+        logx::warn("[skin] RegenerateWeaponSkins patch site unreadable");
+        m_regen = 0;
+        if (m_regen_misses >= kMaxRegenMisses) m_regen_gave_up = true;
+        return false;
+    }
+
+    if (opcode != kRegenCompareOpcode || (word != kRegenOriginalWord && word != target_word)) {
+        logx::warn("[skin] RegenerateWeaponSkins site mismatch (op=0x%04X word=0x%04X) - refusing to patch",
+                   static_cast<unsigned>(opcode), static_cast<unsigned>(word));
+        m_regen = 0;
+        m_regen_gave_up = true;
+        return false;
+    }
+
+    if (word == target_word) {
+        m_regen_patched = true;
+        m_regen_misses = 0;
+        m_last_regen_try = std::chrono::steady_clock::time_point{};
+        logx::info("[skin] RegenerateWeaponSkins already patched at client+0x%llX",
+                   static_cast<unsigned long long>(m_regen - g_client));
+        return true;
+    }
+
+    if (!g_mem.write_protected(m_regen + kRegenWordOffset, &target_word, sizeof(target_word))) {
+        ++m_regen_misses;
+        if (!m_warned_regen_patch) {
+            m_warned_regen_patch = true;
+            logx::warn("[skin] could not patch RegenerateWeaponSkins (missing PROCESS_VM_OPERATION?)");
+        }
+        if (m_regen_misses >= kMaxRegenMisses) m_regen_gave_up = true;
+        return false;
+    }
+
+    m_regen_patched = true;
+    m_regen_misses = 0;
+    m_last_regen_try = std::chrono::steady_clock::time_point{};
+    logx::info("[skin] RegenerateWeaponSkins patched at client+0x%llX (cmp word 0x%04X -> 0x%04X)",
+               static_cast<unsigned long long>(m_regen - g_client),
+               static_cast<unsigned>(kRegenOriginalWord),
+               static_cast<unsigned>(target_word));
+    return true;
+}
+
+bool SkinChanger::ensure_legacy() {
+    if (m_legacy_done) return m_legacy_value != 0;
+    if (!g_client || m_client_size == 0) return false;
+    m_legacy_done = true;
+
+    // 1. The convar name string inside client.dll.
+    sig::Pattern name_pat;
+    for (const char* p = kLegacyConVar; *p; ++p) {
+        name_pat.bytes.push_back(static_cast<uint8_t>(*p));
+        name_pat.wildcard.push_back(false);
+    }
+    name_pat.bytes.push_back(0);
+    name_pat.wildcard.push_back(false);
+
+    const sig::Match name = sig::find(g_client, m_client_size, name_pat);
+    if (!name.ok) {
+        logx::warn("[skin] %s string not found in client.dll - legacy kits keep the game default",
+                   kLegacyConVar);
+        return false;
+    }
+
+    // 2. Every convar registration tail, then keep the one whose lea rdx points
+    // at that exact string. The adjacent lea rcx lands on the ConVarRef.
+    const sig::Pattern reg = sig::Pattern::parse(kLegacyRegisterPattern);
+    const std::vector<sig::Match> sites = sig::find_all(g_client, m_client_size, reg, 20000);
+
+    uintptr_t value_addr = 0;
+    for (const sig::Match& site : sites) {
+        if (rip_target(site.address, 3, 7) != name.address) continue;
+
+        const uintptr_t ref = rip_target(site.address + 7, 3, 7);
+        if (!ref) continue;
+
+        uint64_t data = 0;
+        if (!g_mem.read(ref + kConVarRefDataOffset, data) || data == 0) continue;
+
+        value_addr = static_cast<uintptr_t>(data) + kConVarValueOffset;
+        break;
+    }
+
+    if (!value_addr) {
+        logx::warn("[skin] %s registration site not found - legacy kits keep the game default",
+                   kLegacyConVar);
+        return false;
+    }
+
+    int original = 0;
+    if (!g_mem.read(value_addr, original)) {
+        logx::warn("[skin] %s value unreadable", kLegacyConVar);
+        return false;
+    }
+
+    m_legacy_value = value_addr;
+    m_legacy_original = original;
+    logx::info("[skin] %s = %d (1 always legacy, 0 never, other per paint kit)",
+               kLegacyConVar, original);
+    return true;
+}
+
+bool SkinChanger::any_legacy_configured() const {
+    if (m_cfg.paint_kit > 0 && paintkits::legacy_of(m_cfg.paint_kit)) return true;
+    for (const auto& entry : m_cfg.per_weapon) {
+        if (entry.second > 0 && paintkits::legacy_of(entry.second)) return true;
+    }
+    return false;
+}
+
+void SkinChanger::sync_legacy() {
+    if (!m_legacy_value) return;
+
+    int current = 0;
+    if (!g_mem.read(m_legacy_value, current)) return;
+
+    if (m_cfg.enabled && any_legacy_configured()) {
+        // The game refuses every legacy mesh while the convar reads 0, before
+        // it even looks at the paint kit. Only nudge it when it is actually 0.
+        if (!m_legacy_overridden && current == 0) {
+            const int per_kit = kForceLegacyPerPaintKit;
+            if (g_mem.write(m_legacy_value, per_kit)) {
+                m_legacy_overridden = true;
+                logx::info("[skin] %s 0 -> %d while a legacy skin is configured",
+                           kLegacyConVar, kForceLegacyPerPaintKit);
+            }
+        }
+        return;
+    }
+
+    if (m_legacy_overridden) {
+        if (current == kForceLegacyPerPaintKit) {
+            g_mem.write(m_legacy_value, m_legacy_original);
+            logx::info("[skin] %s restored to %d", kLegacyConVar, m_legacy_original);
+        }
+        m_legacy_overridden = false;
+    }
+}
+
+void SkinChanger::restore_patch_and_convar() {
+    if (m_legacy_overridden && m_legacy_value && g_mem.attached()) {
+        g_mem.write(m_legacy_value, m_legacy_original);
+        logx::info("[skin] %s restored to %d", kLegacyConVar, m_legacy_original);
+    }
+    m_legacy_overridden = false;
+
+    if (m_regen_patched && m_regen && g_mem.attached()) {
+        const uint16_t original = kRegenOriginalWord;
+        if (g_mem.write_protected(m_regen + kRegenWordOffset, &original, sizeof(original))) {
+            logx::info("[skin] RegenerateWeaponSkins compare word restored");
+        } else {
+            logx::warn("[skin] could not restore RegenerateWeaponSkins compare word");
+        }
+    }
+    m_regen_patched = false;
+}
+
+void SkinChanger::flush_regen(std::chrono::steady_clock::time_point now, bool immediate) {
+    if (!m_regen_pending) return;
+    if (!ensure_regen_patch()) {
+        m_regen_pending = false;
+        return;
+    }
+    if (!immediate && (now - m_last_regen) < kRegenEvery) return;
+
+    m_last_regen = now;
+    m_regen_pending = false;
+
+    if (!g_mem.call_thread(m_regen, 0, 400)) {
+        if (!m_warned_regen_call) {
+            m_warned_regen_call = true;
+            logx::warn("[skin] RegenerateWeaponSkins call failed (CreateRemoteThread)");
+        }
+    }
+}
+
+void SkinChanger::observe_attr_vtable(uintptr_t item) {
+    if (m_attr_vtable != 0) return;
+
+    AttrHead head;
+    if (!read_head(item, head)) return;
+    if (head.size <= 0 || head.size > 64 || head.elements == 0) return;
+
+    uint64_t vtable = 0;
+    if (!g_mem.read(static_cast<uintptr_t>(head.elements), vtable) || vtable == 0) return;
+
+    m_attr_vtable = static_cast<uintptr_t>(vtable);
+    logx::info("[skin] captured CEconItemAttribute vtable 0x%llX from a live item",
+               static_cast<unsigned long long>(m_attr_vtable));
+}
+
+bool SkinChanger::update_in_place(uintptr_t elements, int count, int kit, int seed, float wear,
+                                  std::vector<AttrBackup>* backup) const {
+    const float want[3]{ static_cast<float>(kit), static_cast<float>(seed), wear };
+    bool wrote_paint = false;
+
+    for (int i = 0; i < count; ++i) {
+        const uintptr_t entry = elements +
+            static_cast<uintptr_t>(i) * offsets::attr_list::kAttributeSize;
+
+        uint16_t def = 0;
+        if (!g_mem.read(entry + offsets::attr_list::kAttributeDefIndex, def)) return false;
+        if (def < offsets::attr_list::kAttrPaintKit || def > offsets::attr_list::kAttrWear) continue;
+
+        const float value = want[def - offsets::attr_list::kAttrPaintKit];
+
+        if (backup != nullptr) {
+            AttrBackup saved{};
+            saved.index = i;
+            saved.def = def;
+            if (!g_mem.read(entry + offsets::attr_list::kAttributeValue, saved.value)) return false;
+            if (!g_mem.read(entry + offsets::attr_list::kAttributeInitial, saved.initial)) return false;
+            backup->push_back(saved);
+        }
+
+        if (!g_mem.write(entry + offsets::attr_list::kAttributeValue, value)) return false;
+        if (!g_mem.write(entry + offsets::attr_list::kAttributeInitial, value)) return false;
+        if (def == offsets::attr_list::kAttrPaintKit) wrote_paint = true;
+    }
+
+    return wrote_paint;
+}
+
+void SkinChanger::apply_attributes(uintptr_t item, int kit, int seed, float wear, Applied& st) {
+    AttrHead head;
+    if (!read_head(item, head)) return;
+
+    const uintptr_t head_addr = attr_head_addr(item);
+
+    // 1. Our own block is still installed: retire it so we republish a fresh
+    // block with a new pointer. The RegenerateWeaponSkins compare is patched to
+    // watch this pointer field, so an in-place value rewrite alone is invisible
+    // to the game's skin rebuild and the in-hand model never updates.
+    if (st.attrs_owned && st.attr_block != 0) {
+        if (head.size == 3 && head.elements == st.attr_block &&
+            head.marker == offsets::attr_list::kExternalBuffer) {
+            g_mem.write(head_addr + offsets::attr_list::kSize, static_cast<int32_t>(0));
+            g_mem.write(head_addr + offsets::attr_list::kElements, static_cast<uint64_t>(0));
+            g_mem.write(head_addr + offsets::attr_list::kAllocMarker, static_cast<uint32_t>(0));
+            g_mem.remote_free(st.attr_block);
+            st.attrs_owned = false;
+            st.attr_block = 0;
+            head.size = 0;
+            head.elements = 0;
+            head.marker = 0;
+            // fall through to path 5: publish a fresh block (new pointer)
+        } else {
+            // The game replaced or cleared the list: our page is no longer
+            // referenced anywhere, so it is safe to release and forget.
+            g_mem.remote_free(st.attr_block);
+            st.attrs_owned = false;
+            st.attr_block = 0;
+        }
+    }
+
+    // 2. A game-owned list moved: the old snapshot no longer describes it.
+    if (st.attrs_in_place &&
+        (head.elements != st.attr_list_elems || head.size <= 0 || head.size > 64)) {
+        st.attrs_in_place = false;
+        st.attr_list_elems = 0;
+        st.attr_list_size = 0;
+        st.backup.clear();
+    }
+
+    // 3. Existing non-empty list: update matching attributes in place, but only
+    // if it already carries a paint-kit attribute. Otherwise it is the game's.
+    if (head.size > 0 && head.elements != 0) {
+        if (head.size > 64) return;
+
+        if (st.attrs_in_place) {
+            // Same reason as the owned-block path: rewrite values but also force
+            // a pointer bump by clearing and re-publishing the size so the game
+            // notices the attribute list changed.
+            update_in_place(static_cast<uintptr_t>(head.elements), head.size, kit, seed, wear, nullptr);
+            // Nudge the list head: zero the size briefly then restore it. The
+            // patched compare sees the pointer word; we also touch size so the
+            // regen routine doesn't early-out on "same as before" heuristics.
+            const int32_t sz = head.size;
+            g_mem.write(head_addr + offsets::attr_list::kSize, static_cast<int32_t>(0));
+            g_mem.write(head_addr + offsets::attr_list::kSize, sz);
+            return;
+        }
+
+        std::vector<AttrBackup> backup;
+        backup.reserve(3);
+        if (update_in_place(static_cast<uintptr_t>(head.elements), head.size, kit, seed, wear, &backup)) {
+            st.attrs_in_place = true;
+            st.attr_list_elems = static_cast<uintptr_t>(head.elements);
+            st.attr_list_size = head.size;
+            st.backup = std::move(backup);
+            // Bump list size to force the regen path to notice.
+            const int32_t sz = head.size;
+            g_mem.write(head_addr + offsets::attr_list::kSize, static_cast<int32_t>(0));
+            g_mem.write(head_addr + offsets::attr_list::kSize, sz);
+        }
+        return;
+    }
+
+    // 4. Inconsistent shape (size and pointer disagree): leave it alone.
+    if (head.size != 0 || head.elements != 0) return;
+
+    // 5. Empty list: create the three attributes in a page we own. Publish the
+    // pointer first, then the external-buffer marker, then the count, so the
+    // game can never see a non-zero size pointing at a partial array.
+    if (m_attr_vtable == 0) return;  // need a live vtable sample before we can build attrs
+    uint8_t buf[kAttrBlockSize];
+    build_attr_block(buf, static_cast<uint64_t>(m_attr_vtable), kit, seed, wear);
+
+    const uintptr_t block = g_mem.remote_alloc(sizeof(buf));
+    if (!block) return;
+
+    if (!g_mem.remote_write(block, buf, sizeof(buf))) {
+        g_mem.remote_free(block);
+        return;
+    }
+
+    const uint64_t ptr = static_cast<uint64_t>(block);
+    const uint32_t marker = offsets::attr_list::kExternalBuffer;
+    const int32_t size = 3;
+
+    if (!g_mem.write(head_addr + offsets::attr_list::kElements, ptr)) {
+        g_mem.remote_free(block);
+        return;
+    }
+    if (!g_mem.write(head_addr + offsets::attr_list::kAllocMarker, marker)) {
+        g_mem.write(head_addr + offsets::attr_list::kElements, static_cast<uint64_t>(0));
+        g_mem.remote_free(block);
+        return;
+    }
+    if (!g_mem.write(head_addr + offsets::attr_list::kSize, size)) {
+        g_mem.write(head_addr + offsets::attr_list::kAllocMarker, head.marker);
+        g_mem.write(head_addr + offsets::attr_list::kElements, static_cast<uint64_t>(0));
+        g_mem.remote_free(block);
+        return;
+    }
+
+    st.attrs_owned = true;
+    st.attr_block = block;
+
+    // Force the item's network/visual dirty state so the engine picks up the
+    // brand-new attribute list on this same regen pass.
+    g_mem.write(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
+}
+
+void SkinChanger::remove_attributes(uintptr_t item, Applied& st) {
+    AttrHead head;
+    const bool have_head = read_head(item, head);
+    const uintptr_t head_addr = attr_head_addr(item);
+
+    if (st.attrs_owned && st.attr_block != 0) {
+        // Retire the count, pointer and marker only when the list still points
+        // at our page; the page itself is always released because we own it.
+        if (have_head && head.elements == st.attr_block &&
+            head.marker == offsets::attr_list::kExternalBuffer) {
+            g_mem.write(head_addr + offsets::attr_list::kSize, static_cast<int32_t>(0));
+            g_mem.write(head_addr + offsets::attr_list::kElements, static_cast<uint64_t>(0));
+            g_mem.write(head_addr + offsets::attr_list::kAllocMarker, static_cast<uint32_t>(0));
+        }
+        g_mem.remote_free(st.attr_block);
+        st.attrs_owned = false;
+        st.attr_block = 0;
+    }
+
+    if (st.attrs_in_place) {
+        if (have_head && head.elements == st.attr_list_elems && head.size == st.attr_list_size) {
+            for (const AttrBackup& saved : st.backup) {
+                const uintptr_t entry = st.attr_list_elems +
+                    static_cast<uintptr_t>(saved.index) * offsets::attr_list::kAttributeSize;
+
+                uint16_t def = 0;
+                if (!g_mem.read(entry + offsets::attr_list::kAttributeDefIndex, def) ||
+                    def != saved.def) {
+                    continue;
+                }
+
+                g_mem.write(entry + offsets::attr_list::kAttributeValue, saved.value);
+                g_mem.write(entry + offsets::attr_list::kAttributeInitial, saved.initial);
+            }
+        }
+        st.attrs_in_place = false;
+        st.attr_list_elems = 0;
+        st.attr_list_size = 0;
+        st.backup.clear();
+    }
+}
+
+bool SkinChanger::attributes_healthy(uintptr_t item, const Applied& st) const {
+    const float want[3]{ static_cast<float>(st.kit), static_cast<float>(st.seed), st.wear };
+
+    if (st.attrs_owned && st.attr_block != 0) {
+        AttrHead head;
+        if (!read_head(item, head)) return false;
+        if (head.size != 3 || head.elements != st.attr_block ||
+            head.marker != offsets::attr_list::kExternalBuffer) {
+            return false;
+        }
+
+        uint8_t buf[kAttrBlockSize];
+        if (!g_mem.remote_read(st.attr_block, buf, sizeof(buf))) return false;
+
+        for (int i = 0; i < 3; ++i) {
+            const size_t off = static_cast<size_t>(i) * offsets::attr_list::kAttributeSize;
+            uint16_t def = 0;
+            float value = 0.f;
+            std::memcpy(&def, buf + off + offsets::attr_list::kAttributeDefIndex, sizeof(def));
+            std::memcpy(&value, buf + off + offsets::attr_list::kAttributeValue, sizeof(value));
+            const uint16_t expected_def = static_cast<uint16_t>(offsets::attr_list::kAttrPaintKit + i);
+            if (def != expected_def || value != want[i]) return false;
+        }
+        return true;
+    }
+
+    if (st.attrs_in_place) {
+        AttrHead head;
+        if (!read_head(item, head)) return false;
+        if (head.elements != st.attr_list_elems || head.size != st.attr_list_size) return false;
+        if (head.size <= 0 || head.size > 64) return false;
+
+        bool saw_paint = false;
+        for (int i = 0; i < head.size; ++i) {
+            const uintptr_t entry = static_cast<uintptr_t>(head.elements) +
+                static_cast<uintptr_t>(i) * offsets::attr_list::kAttributeSize;
+
+            uint16_t def = 0;
+            if (!g_mem.read(entry + offsets::attr_list::kAttributeDefIndex, def)) return false;
+            if (def < offsets::attr_list::kAttrPaintKit || def > offsets::attr_list::kAttrWear) continue;
+
+            float value = 0.f;
+            if (!g_mem.read(entry + offsets::attr_list::kAttributeValue, value)) return false;
+            if (value != want[def - offsets::attr_list::kAttrPaintKit]) return false;
+            if (def == offsets::attr_list::kAttrPaintKit) saw_paint = true;
+        }
+        return saw_paint;
+    }
+
+    // Nothing of ours is installed (malformed list / allocation refused): not
+    // a drift source, otherwise the poll would rewrite and regen forever.
+    return true;
+}
+
+bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
+    const uintptr_t item = item_view(weapon);
+
+    int32_t paint = 0;
+    int32_t seed = 0;
+    float wear = 0.f;
+    int32_t stat = 0;
+    if (!g_mem.read(weapon + offsets::econ::m_nFallbackPaintKit, paint) || paint != st.kit) return true;
+    if (!g_mem.read(weapon + offsets::econ::m_nFallbackSeed, seed) || seed != st.seed) return true;
+    if (!g_mem.read(weapon + offsets::econ::m_flFallbackWear, wear) || wear != st.wear) return true;
+    if (!g_mem.read(weapon + offsets::econ::m_nFallbackStatTrak, stat) ||
+        stat != (st.stat >= 0 ? st.stat : -1)) {
+        return true;
+    }
+
+    uint32_t xuid_low = 0;
+    uint32_t xuid_high = 0;
+    if (!g_mem.read(weapon + offsets::econ::m_OriginalOwnerXuidLow, xuid_low) || xuid_low != 0) return true;
+    if (!g_mem.read(weapon + offsets::econ::m_OriginalOwnerXuidHigh, xuid_high) || xuid_high != 0) return true;
+
+    uint8_t initialized = 0;
+    uint8_t restore_material = 0;
+    if (!g_mem.read(item + offsets::econ_item::m_bInitialized, initialized) || initialized != 0) return true;
+    if (!g_mem.read(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache, restore_material) ||
+        restore_material != 0) {
+        return true;
+    }
+
+    int32_t quality = 0;
+    if (!g_mem.read(item + offsets::econ_item::m_iEntityQuality, quality) || quality != st.quality) return true;
+
+    uint64_t item_id = 0;
+    uint32_t id_high = 0;
+    uint32_t id_low = 0;
+    if (!g_mem.read(item + offsets::econ_item::m_iItemID, item_id) || item_id != kClientsideItemId) return true;
+    if (!g_mem.read(item + offsets::econ_item::m_iItemIDHigh, id_high) || id_high != 0xFFFFFFFFu) return true;
+    if (!g_mem.read(item + offsets::econ_item::m_iItemIDLow, id_low) || id_low != 0u) return true;
+
+    if (st.target_def != 0) {
+        uint16_t def = 0;
+        if (!g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, def)) return true;
+        if (static_cast<int>(def) != st.target_def) return true;
+    }
+
+    return !attributes_healthy(item, st);
+}
+
+bool SkinChanger::refresh_model(uintptr_t weapon, uintptr_t item) {
+    if (!m_setmodel_done) {
+        m_setmodel_done = true;
+        const sig::Match hit = sig::find(g_client, m_client_size,
+                                         sig::Pattern::parse(kSetModelPattern));
+        m_setmodel = hit.ok ? hit.address : 0;
+        if (!m_setmodel) {
+            logx::warn("[skin] CBaseModelEntity::SetModel signature not found - knife models will not refresh");
+        }
+    }
+    if (!m_setmodel || !g_client || m_client_size == 0) return false;
+
+    const std::vector<uint8_t> stub = build_model_stub(weapon, item, m_setmodel);
+    return g_mem.call_stub(stub.data(), stub.size(), 500);
+}
+
+void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applied& st) {
+    const uintptr_t item = item_view(weapon);
+    if (!item) return;
+
+    observe_attr_vtable(item);
+
+    uint16_t live_def = 0;
+    if (!g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, live_def)) return;
+
+    const int seed = m_cfg.seed;
+    const float wear = m_cfg.wear;
+    const int stat = m_cfg.stat_trak;
+    const int effective_def = target_def != 0 ? target_def : static_cast<int>(live_def);
+    const int quality = fallback_quality(effective_def, stat);
+
+    if (target_def != 0) {
+        if (!st.def_swapped) {
+            st.original_def = static_cast<int>(live_def);
+            uint32_t account = 0;
+            if (g_mem.read(item + offsets::econ_item::m_iAccountID, account)) {
+                st.original_account = account;
+                st.original_account_valid = true;
+            }
+            st.def_swapped = true;
+        }
+
+        if (static_cast<int>(live_def) != target_def) {
+            g_mem.write<uint16_t>(item + offsets::econ_item::m_iItemDefinitionIndex,
+                                  static_cast<uint16_t>(target_def));
+            g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality, quality);
+            g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, kDreamAccountId);
+            refresh_model(weapon, item);
+        }
+    }
+
+    g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
+    g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache,
+                         static_cast<uint8_t>(0));
+
+    g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackPaintKit, kit);
+    g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackSeed, seed);
+    g_mem.write<float>(weapon + offsets::econ::m_flFallbackWear, wear);
+    g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackStatTrak, stat >= 0 ? stat : -1);
+
+    g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidLow, 0u);
+    g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidHigh, 0u);
+
+    g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality, quality);
+
+    // Keep a stable client-side item id; bumping it every tick breaks the
+    // game's own caching. We rely on m_bInitialized + regen patch instead.
+    g_mem.write<uint64_t>(item + offsets::econ_item::m_iItemID, kClientsideItemId);
+    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, 0xFFFFFFFFu);
+    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow, 0u);
+
+    st.target_def = target_def;
+    st.kit = kit;
+    st.seed = seed;
+    st.wear = wear;
+    st.stat = stat;
+    st.quality = quality;
+
+    apply_attributes(item, kit, seed, wear, st);
+
+    // Mark dirty again after attribute install so this pass is the one the
+    // regen reads, even if the game cleared the flag during our writes.
+    g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
+}
+
+void SkinChanger::restore_weapon(uintptr_t weapon, Applied& st) {
+    const uintptr_t item = item_view(weapon);
+    if (!item) return;
+
+    uint16_t live_def = 0;
+    g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, live_def);
+    const int natural_def = st.def_swapped ? st.original_def : static_cast<int>(live_def);
+
+    g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackPaintKit, 0);
+    g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackSeed, 0);
+    g_mem.write<float>(weapon + offsets::econ::m_flFallbackWear, 0.f);
+    g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackStatTrak, -1);
+
+    g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidLow, 0u);
+    g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidHigh, 0u);
+
+    g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
+    g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality,
+                         is_knife(natural_def) ? 3 : 4);
+    g_mem.write<uint64_t>(item + offsets::econ_item::m_iItemID, static_cast<uint64_t>(0));
+    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, 0u);
+    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow, 0u);
+
+    remove_attributes(item, st);
+
+    if (st.def_swapped) {
+        g_mem.write<uint16_t>(item + offsets::econ_item::m_iItemDefinitionIndex,
+                              static_cast<uint16_t>(st.original_def));
+        if (st.original_account_valid) {
+            g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, st.original_account);
+        }
+        refresh_model(weapon, item);
+        st.def_swapped = false;
+    }
 }
 
 void SkinChanger::run(const LocalPlayer& local) {
     const bool forced = m_refresh.exchange(false, std::memory_order_relaxed);
 
-    if (!g_skincfg.enabled || !local.valid()) {
-        // Disabling has to undo the last write, otherwise the gun keeps the skin
-        // it was last given until the entity is rebuilt.
-        if (m_armed && local.valid()) {
-            for_each_weapon(local, [this](uintptr_t weapon, int def) {
-                restore_one(weapon, def);
-            });
-        }
+    // Snapshot config under the menu/config lock so we never race the map.
+    {
+        std::lock_guard<std::mutex> lk(g_skincfg_mtx);
+        m_cfg = g_skincfg;
+    }
 
-        m_last   = Applied{};
-        m_active = 0;
-        m_armed  = false;
+    if (!g_mem.attached() || g_client == 0) {
+        if (m_client != 0 || m_pid != 0 || !m_applied.empty()) {
+            reset_process_state();
+        }
+        m_client = 0;
+        m_pid = 0;
         return;
     }
 
-    Applied next;
-    next.kit     = g_skincfg.paint_kit;
-    next.seed    = g_skincfg.seed;
-    next.stat    = g_skincfg.stat_trak;
-    next.quality = g_skincfg.entity_quality;
-    next.wear    = g_skincfg.wear;
-
-    const uintptr_t active = local.entity().weapon();
-    const auto now = std::chrono::steady_clock::now();
-
-    const bool changed = !m_armed || active != m_active || !(next == m_last);
-    const bool due     = forced || changed || (now - m_last_write) >= kRewriteEvery;
-
-    if (!due) return;
-
-    // A forced pass is a menu click: clear first, then paint. That makes the
-    // "No Skin" tile and a kit swap land in the same tick instead of layering
-    // the new kit on top of the old one.
-    if (forced) {
-        for_each_weapon(local, [this](uintptr_t weapon, int def) { restore_one(weapon, def); });
+    if (g_client != m_client || g_mem.pid() != m_pid) {
+        reset_process_state();
+        m_client = g_client;
+        m_pid = g_mem.pid();
+        m_client_size = g_mem.module_size(L"client.dll");
     }
 
-    for_each_weapon(local, [this](uintptr_t weapon, int def) {
-        int kit = resolve_kit(def);
-        if (kit <= 0) return;                 // nothing bound: leave the item alone
-        if (!kit_fits(kit, def)) return;      // wrong gun for that kit: no paint
+    const auto now = std::chrono::steady_clock::now();
 
-        apply_one(weapon, def, kit);
-    });
+    // ------------------------------------------------------------- disabled
+    if (!m_cfg.enabled) {
+        // A dead or missing local pawn means the roster cannot be trusted yet;
+        // keep tracking and restore once a live player exists again.
+        if (!local.valid()) return;
 
-    m_last       = next;
-    m_active     = active;
-    m_last_write = now;
-    m_armed      = true;
+        if (m_applied.empty()) {
+            restore_patch_and_convar();
+            return;
+        }
+
+        std::vector<WeaponRef> roster;
+        gather_weapons(local, roster);
+
+        bool restored_any = false;
+        for (auto it = m_applied.begin(); it != m_applied.end();) {
+            const uintptr_t weapon = it->first;
+            Applied& st = it->second;
+
+            bool present = false;
+            for (const WeaponRef& ref : roster) {
+                if (ref.weapon == weapon) { present = true; break; }
+            }
+
+            if (present) {
+                restore_weapon(weapon, st);
+                restored_any = true;
+            } else if (st.attrs_owned && st.attr_block) {
+                // Entity is gone from the roster: its pages can be released, but
+                // the stale address itself must not be touched.
+                g_mem.remote_free(st.attr_block);
+            }
+            it = m_applied.erase(it);
+        }
+
+        if (restored_any && ensure_regen_patch()) {
+            m_regen_pending = true;
+            flush_regen(now, true);   // patch still active here: rebuild before restoring it
+        }
+
+        if (m_applied.empty()) {
+            restore_patch_and_convar();
+        }
+        return;
+    }
+
+    if (!local.valid()) return;
+
+    // The patched compare is what makes the game rebuild only our weapons; no
+    // patch means no writes, same as the reference.
+    if (!ensure_regen_patch()) return;
+
+    ensure_legacy();
+    sync_legacy();
+
+    std::vector<WeaponRef> roster;
+    gather_weapons(local, roster);
+
+    // 1. Drop tracked weapons no longer carried by this player.
+    for (auto it = m_applied.begin(); it != m_applied.end();) {
+        bool present = false;
+        for (const WeaponRef& ref : roster) {
+            if (ref.weapon == it->first) { present = true; break; }
+        }
+        if (!present) {
+            if (it->second.attrs_owned && it->second.attr_block) {
+                g_mem.remote_free(it->second.attr_block);
+            }
+            it = m_applied.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    const int seed = m_cfg.seed;
+    const float wear = m_cfg.wear;
+    const int stat = m_cfg.stat_trak;
+
+    const bool poll_due = forced || !m_have_poll || (now - m_last_poll) >= kPollEvery;
+    bool changed = false;
+
+    for (const WeaponRef& ref : roster) {
+        const uintptr_t weapon = ref.weapon;
+
+        uint16_t live_def_raw = 0;
+        if (!g_mem.read(item_view(weapon) + offsets::econ_item::m_iItemDefinitionIndex,
+                        live_def_raw)) {
+            continue;
+        }
+        const int live_def = static_cast<int>(live_def_raw);
+        if (live_def <= 0) continue;
+
+        int target_def = 0;
+        int kit = 0;
+
+        if (is_knife(live_def)) {
+            // Keep the knife type already chosen for this weapon while that
+            // entry is still configured; otherwise scan the loadout ascending.
+            const auto previous = m_applied.find(weapon);
+            if (previous != m_applied.end() && previous->second.target_def != 0) {
+                const int candidate = previous->second.target_def;
+                const auto cfg = m_cfg.per_weapon.find(candidate);
+                if (cfg != m_cfg.per_weapon.end() && cfg->second > 0 &&
+                    kit_fits(cfg->second, candidate)) {
+                    target_def = candidate;
+                }
+            }
+            if (target_def == 0) {
+                for (const auto& entry : m_cfg.per_weapon) {
+                    if (entry.first < kKnifeMin || entry.first > kKnifeMax) continue;
+                    if (entry.second <= 0 || !kit_fits(entry.second, entry.first)) continue;
+                    target_def = entry.first;
+                    break;
+                }
+            }
+
+            const int lookup_def = target_def != 0 ? target_def : live_def;
+            kit = resolve_kit(lookup_def);
+            if (kit <= 0 || !kit_fits(kit, lookup_def)) {
+                // No kit configured for this knife anymore: restore original state.
+                const auto it = m_applied.find(weapon);
+                if (it != m_applied.end()) {
+                    restore_weapon(weapon, it->second); // frees owned attr block
+                    m_applied.erase(it);
+                    changed = true;
+                }
+                continue;
+            }
+        } else {
+            kit = resolve_kit(live_def);
+            if (kit <= 0 || !kit_fits(kit, live_def)) {
+                // Deselected / invalid kit: restore so the in-hand weapon goes back to stock immediately.
+                const auto it = m_applied.find(weapon);
+                if (it != m_applied.end()) {
+                    restore_weapon(weapon, it->second); // frees owned attr block
+                    m_applied.erase(it);
+                    changed = true;
+                }
+                continue;
+            }
+        }
+
+        const auto found = m_applied.find(weapon);
+        if (found == m_applied.end()) {
+            Applied fresh;
+            apply_weapon(weapon, target_def, kit, fresh);
+            m_applied.emplace(weapon, std::move(fresh));
+            changed = true;
+            continue;
+        }
+
+        Applied& st = found->second;
+        const uintptr_t item = item_view(weapon);
+
+        // Config changed but weapon stayed in applied map (e.g. same weapon, different kit)
+        // — force apply now so the in-hand view updates immediately.
+        (void)item;
+
+        if (m_attr_vtable == 0 && poll_due) observe_attr_vtable(item);
+
+        // Knife definition is networked: the server writes the stock knife back
+        // a tick or two after our write. Re-assert it every pass, outside the
+        // applied guard, and let the model reload follow the change.
+        if (target_def != 0) {
+            uint16_t current = 0;
+            if (g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, current) &&
+                static_cast<int>(current) != target_def) {
+                if (!st.def_swapped) {
+                    st.original_def = static_cast<int>(current);
+                    uint32_t account = 0;
+                    if (g_mem.read(item + offsets::econ_item::m_iAccountID, account)) {
+                        st.original_account = account;
+                        st.original_account_valid = true;
+                    }
+                    st.def_swapped = true;
+                }
+
+                g_mem.write<uint16_t>(item + offsets::econ_item::m_iItemDefinitionIndex,
+                                      static_cast<uint16_t>(target_def));
+                g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality,
+                                     fallback_quality(target_def, stat));
+                g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, kDreamAccountId);
+                refresh_model(weapon, item);
+                changed = true;
+            }
+        }
+
+        const bool config_changed = st.kit != kit || st.seed != seed ||
+                                    st.wear != wear || st.stat != stat ||
+                                    st.target_def != target_def;
+
+        bool need = forced || config_changed;
+        if (!need && poll_due) need = weapon_drifted(weapon, st);
+
+        if (!need) continue;
+
+        apply_weapon(weapon, target_def, kit, st);
+        changed = true;
+    }
+
+    if (poll_due) {
+        m_last_poll = now;
+        m_have_poll = true;
+    }
+
+    const bool want_regen = changed || forced;
+    if (want_regen) m_regen_pending = true;
+    // User-driven changes flush immediately so the skin shows in hand on the
+    // next frame instead of waiting out the regen cooldown.
+    flush_regen(now, want_regen);
 }
