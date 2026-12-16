@@ -830,28 +830,14 @@ bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
         return true;
     }
 
-    uint32_t xuid_low = 0;
-    uint32_t xuid_high = 0;
-    if (!g_mem.read(weapon + offsets::econ::m_OriginalOwnerXuidLow, xuid_low) || xuid_low != 0) return true;
-    if (!g_mem.read(weapon + offsets::econ::m_OriginalOwnerXuidHigh, xuid_high) || xuid_high != 0) return true;
-
-    uint8_t initialized = 0;
-    uint8_t restore_material = 0;
-    if (!g_mem.read(item + offsets::econ_item::m_bInitialized, initialized) || initialized != 0) return true;
-    if (!g_mem.read(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache, restore_material) ||
-        restore_material != 0) {
-        return true;
-    }
+    // ItemID high/low -1 is the reliable fallback trigger across builds.
+    uint32_t id_high = 0;
+    uint32_t id_low = 0;
+    if (!g_mem.read(item + offsets::econ_item::m_iItemIDHigh, id_high) || id_high != 0xFFFFFFFFu) return true;
+    if (!g_mem.read(item + offsets::econ_item::m_iItemIDLow,  id_low)  || id_low  != 0xFFFFFFFFu) return true;
 
     int32_t quality = 0;
     if (!g_mem.read(item + offsets::econ_item::m_iEntityQuality, quality) || quality != st.quality) return true;
-
-    uint64_t item_id = 0;
-    uint32_t id_high = 0;
-    uint32_t id_low = 0;
-    if (!g_mem.read(item + offsets::econ_item::m_iItemID, item_id) || item_id != kClientsideItemId) return true;
-    if (!g_mem.read(item + offsets::econ_item::m_iItemIDHigh, id_high) || id_high != 0xFFFFFFFFu) return true;
-    if (!g_mem.read(item + offsets::econ_item::m_iItemIDLow, id_low) || id_low != 0u) return true;
 
     if (st.target_def != 0) {
         uint16_t def = 0;
@@ -913,6 +899,7 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
         }
     }
 
+    // Force fallback path: clear initialized + item IDs so game reads fallbacks.
     g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
     g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache,
                          static_cast<uint8_t>(0));
@@ -922,16 +909,22 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
     g_mem.write<float>(weapon + offsets::econ::m_flFallbackWear, wear);
     g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackStatTrak, stat >= 0 ? stat : -1);
 
+    // Keep owner xuid stable (0 works for local fallback in most builds).
     g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidLow, 0u);
     g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidHigh, 0u);
 
     g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality, quality);
 
-    // Keep a stable client-side item id; bumping it every tick breaks the
-    // game's own caching. We rely on m_bInitialized + regen patch instead.
+    // ItemID high/low -1 makes the game use fallback values.
     g_mem.write<uint64_t>(item + offsets::econ_item::m_iItemID, kClientsideItemId);
     g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, 0xFFFFFFFFu);
-    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow, 0u);
+    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow, 0xFFFFFFFFu);
+
+    // Ensure account id is sane (some builds gate on this).
+    uint32_t acct = 0;
+    if (!g_mem.read(item + offsets::econ_item::m_iAccountID, acct) || acct == 0) {
+        g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, 1u);
+    }
 
     st.target_def = target_def;
     st.kit = kit;
@@ -1062,9 +1055,10 @@ void SkinChanger::run(const LocalPlayer& local) {
     // If patch is unavailable we still apply fallbacks and call regen unpatched
     // as a best-effort (better than no skins at all).
     const bool patched = ensure_regen_patch();
-    if (!patched) {
-        static bool warned = false;
-        if (!warned) { warned = true; logx::warn("[skin] regen patch unavailable - applying fallbacks best-effort"); }
+    static bool warned_patch = false;
+    if (!patched && !warned_patch && m_regen == 0) {
+        warned_patch = true;
+        logx::warn("[skin] regen address not found yet - applying fallbacks only");
     }
 
     ensure_legacy();
@@ -1170,6 +1164,8 @@ void SkinChanger::run(const LocalPlayer& local) {
         if (found == m_applied.end()) {
             Applied fresh;
             apply_weapon(weapon, target_def, kit, fresh);
+            logx::info("[skin] apply weapon=0x%llX def=%d kit=%d",
+                       static_cast<unsigned long long>(weapon), target_def != 0 ? target_def : ref.def, kit);
             m_applied.emplace(weapon, std::move(fresh));
             changed = true;
             continue;
@@ -1220,6 +1216,9 @@ void SkinChanger::run(const LocalPlayer& local) {
 
         if (!need) continue;
 
+        logx::info("[skin] reapply weapon=0x%llX def=%d kit=%d forced=%d cfg_changed=%d poll=%d drift=%d",
+                   static_cast<unsigned long long>(weapon), target_def != 0 ? target_def : live_def, kit,
+                   forced ? 1 : 0, config_changed ? 1 : 0, poll_due ? 1 : 0, (need && !forced && !config_changed) ? 1 : 0);
         apply_weapon(weapon, target_def, kit, st);
         changed = true;
     }
