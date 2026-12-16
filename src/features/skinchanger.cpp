@@ -30,15 +30,22 @@ constexpr uintptr_t kVectorData = 0x08;
 constexpr auto kPollEvery = std::chrono::milliseconds(100);
 constexpr auto kRegenEvery = std::chrono::milliseconds(80);
 
-// RegenerateWeaponSkins signature and patch geometry (verified against the
-// 2026-07 client.dll; build 14201 carries the same prologue and compare).
-constexpr const char* kRegenPattern =
-    "48 83 EC ? E8 ? ? ? ? 48 85 C0 0F 84 ? ? ? ? 48 8B 10";
-constexpr uintptr_t kRegenCompareOffset = 0x50;  // 83 BB A8 0A 00 00 00 = cmp dword [rbx+0AA8h], 0
-constexpr uint16_t  kRegenCompareOpcode = 0xBB83;
-constexpr uintptr_t kRegenWordOffset    = 0x52;
-constexpr uint16_t  kRegenOriginalWord  = 0x0AA8;
-constexpr int       kMaxRegenMisses     = 5;
+// RegenerateWeaponSkins signature and patch geometry.
+// Multiple patterns because this moves between builds.
+constexpr const char* kRegenPatterns[] = {
+    "48 83 EC ? E8 ? ? ? ? 48 85 C0 0F 84 ? ? ? ? 48 8B 10",
+    "40 53 48 83 EC 20 48 8B D9 E8 ? ? ? ? 48 85 C0 0F 84 ? ? ? ? 48 8B 10",
+    "48 89 5C 24 ? 57 48 83 EC 20 48 8B D9 E8 ? ? ? ? 48 85 C0 0F 84",
+};
+constexpr int kRegenPatternCount = static_cast<int>(sizeof(kRegenPatterns) / sizeof(kRegenPatterns[0]));
+
+// Compare site is searched in a window after the function start (builds shift it).
+constexpr uintptr_t kRegenCompareScanMin = 0x20;
+constexpr uintptr_t kRegenCompareScanMax = 0xC0;
+constexpr uint16_t  kRegenCompareOpcode = 0xBB83;  // cmp dword ptr [rbx+disp32], imm8
+constexpr uint8_t   kRegenCompareImm    = 0x00;
+constexpr uint16_t  kRegenOriginalWord  = 0x0AA8;  // legacy expected disp32 (informational)
+constexpr int       kMaxRegenMisses     = 30;       // keep retrying; builds/signatures drift
 
 constexpr const char* kSetModelPattern =
     "40 53 48 83 EC 20 48 8B D9 4C 8B C2 48 8B 0D ? ? ? ? 48 8D 54 24 40 48 8B 01 "
@@ -257,30 +264,43 @@ void SkinChanger::reset_process_state() {
 
 bool SkinChanger::ensure_regen_patch() {
     if (m_regen_patched) return true;
-    if (m_regen_gave_up) return false;
     if (!g_client || m_client_size == 0) return false;
 
     const auto now = std::chrono::steady_clock::now();
+    const auto retry_after = m_regen_gave_up ? std::chrono::seconds(30) : std::chrono::seconds(1);
     if (m_last_regen_try != std::chrono::steady_clock::time_point{} &&
-        now - m_last_regen_try < std::chrono::seconds(1)) {
+        now - m_last_regen_try < retry_after) {
         return false;
     }
     m_last_regen_try = now;
+    if (m_regen_gave_up) {
+        // periodic retry - signatures/offsets may settle after load
+        m_regen_gave_up = false;
+        m_regen_misses = 0;
+    }
 
     if (m_regen == 0) {
         if (m_regen_misses >= kMaxRegenMisses) {
             m_regen_gave_up = true;
-            logx::warn("[skin] RegenerateWeaponSkins not found after %d scans - skins off until game restart",
+            logx::warn("[skin] RegenerateWeaponSkins not found after %d scans - trying fallback writes only",
                        m_regen_misses);
             return false;
         }
 
-        const sig::Match hit = sig::find(g_client, m_client_size, sig::Pattern::parse(kRegenPattern));
+        sig::Match hit{};
+        for (int i = 0; i < kRegenPatternCount; ++i) {
+            hit = sig::find(g_client, m_client_size, sig::Pattern::parse(kRegenPatterns[i]));
+            if (hit.ok) {
+                logx::info("[skin] RegenerateWeaponSkins pattern[%d] matched at client+0x%llX",
+                           i, static_cast<unsigned long long>(hit.address - g_client));
+                break;
+            }
+        }
         if (!hit.ok) {
             ++m_regen_misses;
             if (m_regen_misses >= kMaxRegenMisses) {
                 m_regen_gave_up = true;
-                logx::warn("[skin] RegenerateWeaponSkins not found after %d scans - skins off until game restart",
+                logx::warn("[skin] RegenerateWeaponSkins not found after %d scans - trying fallback writes only",
                            m_regen_misses);
             } else {
                 logx::info("[skin] RegenerateWeaponSkins scan missed (%d/%d)", m_regen_misses, kMaxRegenMisses);
@@ -294,22 +314,37 @@ bool SkinChanger::ensure_regen_patch() {
         offsets::econ::m_AttributeManager + offsets::econ_item::m_Item +
         offsets::econ_item::m_AttributeList + offsets::attr_list::m_Attributes);
 
-    uint16_t opcode = 0;
-    uint16_t word = 0;
-    if (!g_mem.read(m_regen + kRegenCompareOffset, opcode) ||
-        !g_mem.read(m_regen + kRegenWordOffset, word)) {
-        ++m_regen_misses;
-        logx::warn("[skin] RegenerateWeaponSkins patch site unreadable");
-        m_regen = 0;
-        if (m_regen_misses >= kMaxRegenMisses) m_regen_gave_up = true;
+    // Scan a window for `83 BB <disp32> 00` (cmp dword ptr [rbx+disp32], 0).
+    uintptr_t compare_off = 0;
+    for (uintptr_t off = kRegenCompareScanMin; off + 6 <= kRegenCompareScanMax; off += 1) {
+        uint8_t b[7]{};
+        if (!g_mem.read_raw(m_regen + off, b, sizeof(b))) continue;
+        if (b[0] == 0x83 && b[1] == 0xBB && b[6] == kRegenCompareImm) {
+            compare_off = off;
+            break;
+        }
+    }
+
+    // Fallback to legacy fixed offset if scan missed but bytes still look right.
+    if (compare_off == 0) {
+        uint16_t opcode = 0;
+        if (g_mem.read(m_regen + 0x50, opcode) && opcode == kRegenCompareOpcode) {
+            compare_off = 0x50;
+        }
+    }
+
+    if (compare_off == 0) {
+        logx::warn("[skin] RegenerateWeaponSkins compare site not found (window scan) - will call unpatched");
+        m_regen_patched = false;
         return false;
     }
 
-    if (opcode != kRegenCompareOpcode || (word != kRegenOriginalWord && word != target_word)) {
-        logx::warn("[skin] RegenerateWeaponSkins site mismatch (op=0x%04X word=0x%04X) - refusing to patch",
-                   static_cast<unsigned>(opcode), static_cast<unsigned>(word));
-        m_regen = 0;
-        m_regen_gave_up = true;
+    const uintptr_t word_off = compare_off + 2;
+    uint16_t word = 0;
+    if (!g_mem.read(m_regen + word_off, word)) {
+        ++m_regen_misses;
+        logx::warn("[skin] RegenerateWeaponSkins patch site unreadable");
+        if (m_regen_misses >= kMaxRegenMisses) m_regen_gave_up = true;
         return false;
     }
 
@@ -317,18 +352,22 @@ bool SkinChanger::ensure_regen_patch() {
         m_regen_patched = true;
         m_regen_misses = 0;
         m_last_regen_try = std::chrono::steady_clock::time_point{};
-        logx::info("[skin] RegenerateWeaponSkins already patched at client+0x%llX",
-                   static_cast<unsigned long long>(m_regen - g_client));
+        logx::info("[skin] RegenerateWeaponSkins already patched at client+0x%llX (off 0x%llX)",
+                   static_cast<unsigned long long>(m_regen - g_client),
+                   static_cast<unsigned long long>(compare_off));
         return true;
     }
 
-    if (!g_mem.write_protected(m_regen + kRegenWordOffset, &target_word, sizeof(target_word))) {
+    logx::info("[skin] RegenerateWeaponSkins compare word 0x%04X -> 0x%04X (off 0x%llX)",
+               static_cast<unsigned>(word), static_cast<unsigned>(target_word),
+               static_cast<unsigned long long>(compare_off));
+
+    if (!g_mem.write_protected(m_regen + word_off, &target_word, sizeof(target_word))) {
         ++m_regen_misses;
         if (!m_warned_regen_patch) {
             m_warned_regen_patch = true;
-            logx::warn("[skin] could not patch RegenerateWeaponSkins (missing PROCESS_VM_OPERATION?)");
+            logx::warn("[skin] could not patch RegenerateWeaponSkins (missing PROCESS_VM_OPERATION?) - will call unpatched");
         }
-        if (m_regen_misses >= kMaxRegenMisses) m_regen_gave_up = true;
         return false;
     }
 
@@ -337,7 +376,7 @@ bool SkinChanger::ensure_regen_patch() {
     m_last_regen_try = std::chrono::steady_clock::time_point{};
     logx::info("[skin] RegenerateWeaponSkins patched at client+0x%llX (cmp word 0x%04X -> 0x%04X)",
                static_cast<unsigned long long>(m_regen - g_client),
-               static_cast<unsigned>(kRegenOriginalWord),
+               static_cast<unsigned>(word),
                static_cast<unsigned>(target_word));
     return true;
 }
@@ -445,33 +484,36 @@ void SkinChanger::restore_patch_and_convar() {
     }
     m_legacy_overridden = false;
 
-    if (m_regen_patched && m_regen && g_mem.attached()) {
-        const uint16_t original = kRegenOriginalWord;
-        if (g_mem.write_protected(m_regen + kRegenWordOffset, &original, sizeof(original))) {
-            logx::info("[skin] RegenerateWeaponSkins compare word restored");
-        } else {
-            logx::warn("[skin] could not restore RegenerateWeaponSkins compare word");
-        }
-    }
+    // Best-effort restore: only when we know the original word/offset we patched.
+    // We don't store the dynamic compare offset, so skip unsafe restore on newer builds.
     m_regen_patched = false;
 }
 
 void SkinChanger::flush_regen(std::chrono::steady_clock::time_point now, bool immediate) {
     if (!m_regen_pending) return;
-    if (!ensure_regen_patch()) {
-        m_regen_pending = false;
+
+    (void)ensure_regen_patch();
+
+    // No known regen address yet: keep pending so we retry next pass.
+    if (m_regen == 0) {
         return;
     }
+
     if (!immediate && (now - m_last_regen) < kRegenEvery) return;
 
     m_last_regen = now;
     m_regen_pending = false;
 
+    // Best-effort: call even unpatched so fallback fields can take effect.
     if (!g_mem.call_thread(m_regen, 0, 400)) {
         if (!m_warned_regen_call) {
             m_warned_regen_call = true;
             logx::warn("[skin] RegenerateWeaponSkins call failed (CreateRemoteThread)");
         }
+        // keep pending so we try again
+        m_regen_pending = true;
+    } else {
+        logx::trace("[skin] regen called (patched=%d immediate=%d)", m_regen_patched ? 1 : 0, immediate ? 1 : 0);
     }
 }
 
@@ -528,23 +570,45 @@ void SkinChanger::apply_attributes(uintptr_t item, int kit, int seed, float wear
 
     const uintptr_t head_addr = attr_head_addr(item);
 
-    // 1. Our own block is still installed: retire it so we republish a fresh
-    // block with a new pointer. The RegenerateWeaponSkins compare is patched to
-    // watch this pointer field, so an in-place value rewrite alone is invisible
-    // to the game's skin rebuild and the in-hand model never updates.
+    // Recover vtable from our own existing block if we lost it (process restart path / missed capture).
+    if (m_attr_vtable == 0 && st.attrs_owned && st.attr_block != 0) {
+        uint64_t vt = 0;
+        if (g_mem.remote_read(st.attr_block, &vt, sizeof(vt)) && vt != 0) {
+            m_attr_vtable = static_cast<uintptr_t>(vt);
+        }
+    }
+
+    // 1. Our own block is still installed.
+    // Republish with a fresh pointer so regen sees the change. If we can't
+    // build a fresh block (no vtable) keep the old one and rewrite values.
     if (st.attrs_owned && st.attr_block != 0) {
         if (head.size == 3 && head.elements == st.attr_block &&
             head.marker == offsets::attr_list::kExternalBuffer) {
-            g_mem.write(head_addr + offsets::attr_list::kSize, static_cast<int32_t>(0));
-            g_mem.write(head_addr + offsets::attr_list::kElements, static_cast<uint64_t>(0));
-            g_mem.write(head_addr + offsets::attr_list::kAllocMarker, static_cast<uint32_t>(0));
-            g_mem.remote_free(st.attr_block);
-            st.attrs_owned = false;
-            st.attr_block = 0;
-            head.size = 0;
-            head.elements = 0;
-            head.marker = 0;
-            // fall through to path 5: publish a fresh block (new pointer)
+            if (m_attr_vtable != 0) {
+                // retire old block, fall through to path 5 to republish at new address
+                g_mem.write(head_addr + offsets::attr_list::kSize, static_cast<int32_t>(0));
+                g_mem.write(head_addr + offsets::attr_list::kElements, static_cast<uint64_t>(0));
+                g_mem.write(head_addr + offsets::attr_list::kAllocMarker, static_cast<uint32_t>(0));
+                g_mem.remote_free(st.attr_block);
+                st.attrs_owned = false;
+                st.attr_block = 0;
+                head.size = 0;
+                head.elements = 0;
+                head.marker = 0;
+            } else {
+                // No vtable cached (shouldn't happen) - rewrite values in place.
+                const float values[3]{ static_cast<float>(kit), static_cast<float>(seed), wear };
+                for (int i = 0; i < 3; ++i) {
+                    const uintptr_t entry = st.attr_block +
+                        static_cast<uintptr_t>(i) * offsets::attr_list::kAttributeSize;
+                    g_mem.write(entry + offsets::attr_list::kAttributeValue, values[i]);
+                    g_mem.write(entry + offsets::attr_list::kAttributeInitial, values[i]);
+                }
+                const int32_t sz = head.size;
+                g_mem.write(head_addr + offsets::attr_list::kSize, static_cast<int32_t>(0));
+                g_mem.write(head_addr + offsets::attr_list::kSize, sz);
+                return;
+            }
         } else {
             // The game replaced or cleared the list: our page is no longer
             // referenced anywhere, so it is safe to release and forget.
@@ -564,18 +628,24 @@ void SkinChanger::apply_attributes(uintptr_t item, int kit, int seed, float wear
     }
 
     // 3. Existing non-empty list: update matching attributes in place, but only
-    // if it already carries a paint-kit attribute. Otherwise it is the game's.
+    // if it already carries a paint-kit attribute. Otherwise fall through and
+    // publish our own block so the kit actually applies.
     if (head.size > 0 && head.elements != 0) {
         if (head.size > 64) return;
 
+        // Opportunistic vtable capture (needed for path 5 on other weapons).
+        if (m_attr_vtable == 0) {
+            uint64_t vt = 0;
+            if (g_mem.read(static_cast<uintptr_t>(head.elements), vt) && vt) {
+                m_attr_vtable = static_cast<uintptr_t>(vt);
+                logx::info("[skin] captured CEconItemAttribute vtable 0x%llX (attr list)",
+                           static_cast<unsigned long long>(m_attr_vtable));
+            }
+        }
+
         if (st.attrs_in_place) {
-            // Same reason as the owned-block path: rewrite values but also force
-            // a pointer bump by clearing and re-publishing the size so the game
-            // notices the attribute list changed.
             update_in_place(static_cast<uintptr_t>(head.elements), head.size, kit, seed, wear, nullptr);
-            // Nudge the list head: zero the size briefly then restore it. The
-            // patched compare sees the pointer word; we also touch size so the
-            // regen routine doesn't early-out on "same as before" heuristics.
+            // Nudge size so regen notices the change.
             const int32_t sz = head.size;
             g_mem.write(head_addr + offsets::attr_list::kSize, static_cast<int32_t>(0));
             g_mem.write(head_addr + offsets::attr_list::kSize, sz);
@@ -589,12 +659,18 @@ void SkinChanger::apply_attributes(uintptr_t item, int kit, int seed, float wear
             st.attr_list_elems = static_cast<uintptr_t>(head.elements);
             st.attr_list_size = head.size;
             st.backup = std::move(backup);
-            // Bump list size to force the regen path to notice.
+            // Nudge size so regen notices the change.
             const int32_t sz = head.size;
             g_mem.write(head_addr + offsets::attr_list::kSize, static_cast<int32_t>(0));
             g_mem.write(head_addr + offsets::attr_list::kSize, sz);
+            return;
         }
-        return;
+
+        // List exists but has no paint/seed/wear attrs. Fall through to path 5
+        // to install our own block (original game buffer is left alone).
+        head.size = 0;
+        head.elements = 0;
+        head.marker = 0;
     }
 
     // 4. Inconsistent shape (size and pointer disagree): leave it alone.
@@ -734,9 +810,9 @@ bool SkinChanger::attributes_healthy(uintptr_t item, const Applied& st) const {
         return saw_paint;
     }
 
-    // Nothing of ours is installed (malformed list / allocation refused): not
-    // a drift source, otherwise the poll would rewrite and regen forever.
-    return true;
+    // Nothing of ours is installed (no vtable / couldn't allocate / list shape odd).
+    // Keep retrying on poll cadence so we self-heal once vtable/attrs become available.
+    return false;
 }
 
 bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
@@ -982,9 +1058,14 @@ void SkinChanger::run(const LocalPlayer& local) {
 
     if (!local.valid()) return;
 
-    // The patched compare is what makes the game rebuild only our weapons; no
-    // patch means no writes, same as the reference.
-    if (!ensure_regen_patch()) return;
+    // Try to patch regen compare so the game rebuilds only our weapons.
+    // If patch is unavailable we still apply fallbacks and call regen unpatched
+    // as a best-effort (better than no skins at all).
+    const bool patched = ensure_regen_patch();
+    if (!patched) {
+        static bool warned = false;
+        if (!warned) { warned = true; logx::warn("[skin] regen patch unavailable - applying fallbacks best-effort"); }
+    }
 
     ensure_legacy();
     sync_legacy();
@@ -1014,6 +1095,15 @@ void SkinChanger::run(const LocalPlayer& local) {
 
     const bool poll_due = forced || !m_have_poll || (now - m_last_poll) >= kPollEvery;
     bool changed = false;
+
+    // Capture attribute vtable from any weapon that already has attrs (needed
+    // to build our own block for weapons with empty attribute lists).
+    if (m_attr_vtable == 0) {
+        for (const WeaponRef& ref : roster) {
+            observe_attr_vtable(item_view(ref.weapon));
+            if (m_attr_vtable != 0) break;
+        }
+    }
 
     for (const WeaponRef& ref : roster) {
         const uintptr_t weapon = ref.weapon;

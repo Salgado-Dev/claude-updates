@@ -739,11 +739,13 @@ bool preview_panel(float w, float h, int def, int current, const char* pattern, 
     char seed[32]{};
     char stat[32]{};
 
-    std::snprintf(wear, sizeof(wear), "%.3f", static_cast<double>(g_skincfg.wear));
-    std::snprintf(seed, sizeof(seed), "%d", g_skincfg.seed);
+    SkinConfig snap;
+    { std::lock_guard<std::mutex> _slk(g_skincfg_mtx); snap = g_skincfg; }
+    std::snprintf(wear, sizeof(wear), "%.3f", static_cast<double>(snap.wear));
+    std::snprintf(seed, sizeof(seed), "%d", snap.seed);
 
-    if (g_skincfg.stat_trak < 0) std::snprintf(stat, sizeof(stat), "-");
-    else std::snprintf(stat, sizeof(stat), "%d", g_skincfg.stat_trak);
+    if (snap.stat_trak < 0) std::snprintf(stat, sizeof(stat), "-");
+    else std::snprintf(stat, sizeof(stat), "%d", snap.stat_trak);
 
     const float sg = 8.f;
     const float sw = (tw - sg * 2.f) / 3.f;
@@ -753,7 +755,7 @@ bool preview_panel(float w, float h, int def, int current, const char* pattern, 
     const char* labels[3]{ "WEAR", "SEED", "STATTRAK" };
     const char* values[3]{ wear, seed, stat };
     const ImU32  vcol[3]{ ui::c_text, ui::c_text,
-                          g_skincfg.stat_trak >= 0 ? ui::c_warn : ui::c_dim };
+                          snap.stat_trak >= 0 ? ui::c_warn : ui::c_dim };
 
     for (int i = 0; i < 3; ++i) {
         const ImVec2 s0(tx + static_cast<float>(i) * (sw + sg), sy);
@@ -1513,8 +1515,10 @@ void Menu::page_misc() {
 }
 
 void Menu::page_skin() {
-    std::lock_guard<std::mutex> _skinlk(g_skincfg_mtx);
-    if (!ui::section("SKIN CHANGER", "skin changer paint kit wear seed stattrak")) return;
+    SkinConfig cfg;
+    { std::lock_guard<std::mutex> _skinlk(g_skincfg_mtx); cfg = g_skincfg; }
+    bool dirty = false;
+    (void)ui::section("SKIN CHANGER", "skin changer paint kit wear seed stattrak"); // always render
 
     const float avail = ImGui::GetContentRegionAvail().x;
 
@@ -1562,10 +1566,10 @@ void Menu::page_skin() {
 
         ImU32 dot = 0;
         const char* dot_tip = nullptr;
-        const auto cfg = g_skincfg.per_weapon.find(wdef);
-        if (cfg != g_skincfg.per_weapon.end() && cfg->second > 0) {
-            dot = kit_tint(kit_index_of(cfg->second), cfg->second);
-            dot_tip = paintkits::name_of(cfg->second);
+        const auto it_cfg = cfg.per_weapon.find(wdef);
+        if (it_cfg != cfg.per_weapon.end() && it_cfg->second > 0) {
+            dot = kit_tint(kit_index_of(it_cfg->second), it_cfg->second);
+            dot_tip = paintkits::name_of(it_cfg->second);
         }
 
         if (weapon_icon(wdef, assets::texture(path), weapons::class_of(wdef),
@@ -1578,8 +1582,8 @@ void Menu::page_skin() {
 
     const int def = m_skin_weapon >= 0 ? kWeapons[m_skin_weapon].def : 0;
 
-    const auto kit_it = g_skincfg.per_weapon.find(def);
-    const int  current = kit_it == g_skincfg.per_weapon.end() ? 0 : kit_it->second;
+    const auto kit_it = cfg.per_weapon.find(def);
+    const int  current = kit_it == cfg.per_weapon.end() ? 0 : kit_it->second;
     const int  kit_index = current > 0 ? kit_index_of(current) : -1;
 
     const std::string pattern = current > 0
@@ -1589,7 +1593,7 @@ void Menu::page_skin() {
 
     const ImU32 tint = kit_index >= 0 ? kit_tint(kit_index, current) : ui::c_dim;
     const bool legacy = current > 0 && paintkits::legacy_of(current);
-    const char* quality = quality_name(def, g_skincfg.stat_trak);
+    const char* quality = quality_name(def, cfg.stat_trak);
 
     char hero[64]{};
     if (current > 0) {
@@ -1598,13 +1602,13 @@ void Menu::page_skin() {
         std::snprintf(hero, sizeof(hero), "res/weapons/%d.png", def);
     }
 
-    const bool was_enabled = g_skincfg.enabled;
+    const bool was_enabled = cfg.enabled;
     if (preview_panel(avail, 172.f, def, current, pattern.c_str(), rarity.c_str(),
                       legacy, quality, assets::texture(hero), weapons::class_of(def), tint,
-                      &g_skincfg.enabled, m_skin_flash)) {
+                      &cfg.enabled, m_skin_flash)) {
         ImGui::OpenPopup("##skin_setup");
     }
-    if (was_enabled != g_skincfg.enabled) g_skinchanger.request_refresh();
+    if (was_enabled != cfg.enabled) dirty = true;
 
     ImGui::SetNextWindowSize(ImVec2(268.f, 0.f), ImGuiCond_Appearing);
 
@@ -1612,10 +1616,10 @@ void Menu::page_skin() {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f, 12.f));
 
         bool touched = false;
-        touched |= ui::slider_float("Wear", &g_skincfg.wear, 0.f, 1.f, "%.4f");
-        touched |= ui::slider_int("Seed", &g_skincfg.seed, 0, 1000);
-        touched |= ui::slider_int("StatTrak", &g_skincfg.stat_trak, -1, 1000);
-        if (touched) g_skinchanger.request_refresh();
+        touched |= ui::slider_float("Wear", &cfg.wear, 0.f, 1.f, "%.4f");
+        touched |= ui::slider_int("Seed", &cfg.seed, 0, 1000);
+        touched |= ui::slider_int("StatTrak", &cfg.stat_trak, -1, 1000);
+        if (touched) dirty = true;
 
         ui::gap(4.f);
         ui::hint("Wear, seed and StatTrak apply to every weapon. Quality follows the item: "
@@ -1650,8 +1654,8 @@ void Menu::page_skin() {
 
         ImGui::TableNextColumn();
         if (ui::button("Clear all", ImVec2(92.f, ui::kRowH))) {
-            g_skincfg.per_weapon.clear();
-            g_skinchanger.request_refresh();
+            cfg.per_weapon.clear();
+            dirty = true;
             m_skin_flash = 1.f;
         }
 
@@ -1667,7 +1671,7 @@ void Menu::page_skin() {
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
                           ImGui::ColorConvertU32ToFloat4(ui::with_alpha(ui::c_panel, 0.35f)));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.f, 0.f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.f, 6.f));
     ImGui::BeginChild("##skins", ImVec2(0.f, ImGui::GetContentRegionAvail().y),
                       ImGuiChildFlags_None, ImGuiWindowFlags_AlwaysVerticalScrollbar);
 
@@ -1697,8 +1701,8 @@ void Menu::page_skin() {
     if (!want_rarity && contains_ci("No Skin", query)) {
         if (tile(0, "No Skin", "Stock finish - no paint kit", assets::texture(stock_path),
                  weapons::class_of(def), ui::c_dim, current == 0, tile_w, tile_h)) {
-            g_skincfg.per_weapon.erase(def);
-            g_skinchanger.request_refresh();
+            cfg.per_weapon.erase(def);
+            dirty = true;
             m_skin_flash = 1.f;
         }
 
@@ -1722,11 +1726,11 @@ void Menu::page_skin() {
 
         if (tile(kit, label.c_str(), paintkits::name_at(i), assets::texture(skin_path),
                  weapons::class_of(def), kit_tint(i, kit), kit == current, tile_w, tile_h)) {
-            g_skincfg.per_weapon[def] = kit;
+            cfg.per_weapon[def] = kit;
             // Picking a skin is the order: never leave the changer off behind a
             // click, or the tile looks broken.
-            g_skincfg.enabled = true;
-            g_skinchanger.request_refresh();
+            cfg.enabled = true;
+            dirty = true;
             m_skin_flash = 1.f;
         }
 
@@ -1754,6 +1758,11 @@ void Menu::page_skin() {
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
+
+    if (dirty) {
+        { std::lock_guard<std::mutex> _skinlk(g_skincfg_mtx); g_skincfg = cfg; }
+        g_skinchanger.request_refresh();
+    }
 }
 
 void Menu::page_keys() {
