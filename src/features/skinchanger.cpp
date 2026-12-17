@@ -974,23 +974,19 @@ void SkinChanger::ensure_weapon_fns() {
 }
 
 bool SkinChanger::refresh_model(uintptr_t weapon, uintptr_t item) {
+    // Disabled: remote stub execution into game process caused crashes.
+    // Knife def index is still written; visual model may require respawn/pickup.
+    (void)weapon; (void)item;
     if (!m_setmodel_done) {
         m_setmodel_done = true;
-        const sig::Match hit = sig::find(g_client, m_client_size,
-                                         sig::Pattern::parse(kSetModelPattern));
-        m_setmodel = hit.ok ? hit.address : 0;
-        if (!m_setmodel) {
-            logx::warn("[skin] CBaseModelEntity::SetModel signature not found - knife models will not refresh");
-        }
+        logx::info("[skin] SetModel remote call disabled (crash-safe mode)");
     }
-    if (!m_setmodel || !g_client || m_client_size == 0) return false;
-
-    const std::vector<uint8_t> stub = build_model_stub(weapon, item, m_setmodel);
-    return g_mem.call_stub(stub.data(), stub.size(), 500);
+    return false;
 }
 
 void SkinChanger::refresh_visuals(uintptr_t weapon, int kit) {
-    ensure_weapon_fns();
+    // CRASH-SAFE PATH: direct memory writes only. No CreateRemoteThread into game
+    // functions (unstable across builds / thread context).
     const uintptr_t item = item_view(weapon);
     const bool legacy = paintkits::legacy_of(kit);
 
@@ -998,18 +994,19 @@ void SkinChanger::refresh_visuals(uintptr_t weapon, int kit) {
     const uintptr_t node = g_mem.read<uintptr_t>(weapon + offsets::pawn::m_pGameSceneNode);
     if (node) {
         const uint64_t mask = legacy ? 2ull : 1ull;
-        // direct write (reliable, fast) + best-effort fn call
         g_mem.write<uint64_t>(node + offsets::skeleton::m_modelState + offsets::model_state::m_MeshGroupMask, mask);
-        if (m_fn_mesh_group) call2(m_fn_mesh_group, static_cast<uint64_t>(node), mask, 150);
+        // also touch dirty mesh mask block if present
+        const uintptr_t dirty = g_mem.read<uintptr_t>(node + offsets::skeleton::m_modelState + offsets::model_state::m_pDirtyModelData);
+        if (dirty) {
+            g_mem.write<uint64_t>(dirty + offsets::model_state::m_DirtyMeshGroupMask, mask);
+        }
     }
 
-    // Econ post-update + composite + skin update on the weapon entity.
-    if (m_fn_econ_update) call2(m_fn_econ_update, static_cast<uint64_t>(weapon), 1ull, 200);
-    if (m_fn_composite)   call2(m_fn_composite, static_cast<uint64_t>(weapon + m_composite_owner_off), 1ull, 200);
-    if (m_fn_update_skin) call2(m_fn_update_skin, static_cast<uint64_t>(weapon), 1ull, 200);
-
-    // Nudge item view dirty so next frame picks it up too.
-    if (item) g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
+    // Nudge item view dirty so regen/engine picks it up.
+    if (item) {
+        g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
+        g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache, static_cast<uint8_t>(1));
+    }
 }
 
 void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applied& st) {
@@ -1086,8 +1083,10 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
     // regen/visual update reads.
     g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
 
-    // Force immediate in-hand visual refresh (best effort, per-weapon).
+    // Force immediate in-hand visual refresh (memory-only).
     refresh_visuals(weapon, kit);
+    logx::info("[skin] applied+refreshed weapon=0x%llX def=%d kit=%d",
+               static_cast<unsigned long long>(weapon), effective_def, kit);
 }
 
 void SkinChanger::restore_weapon(uintptr_t weapon, Applied& st) {
@@ -1204,19 +1203,11 @@ void SkinChanger::run(const LocalPlayer& local) {
 
     if (!local.valid()) return;
 
-    // Resolve direct per-weapon update funcs (preferred over global regen patch).
+    // Memory-only mode: no remote game-function calls (prevents CS2 crash).
+    // We still resolve signatures for diagnostics but do NOT call them.
     ensure_weapon_fns();
 
-    // Try to patch regen compare so the game rebuilds only our weapons.
-    // If patch is unavailable we still apply fallbacks and call regen unpatched
-    // as a best-effort (better than no skins at all).
-    const bool patched = ensure_regen_patch();
-    static bool warned_patch = false;
-    if (!patched && !warned_patch && m_regen == 0) {
-        warned_patch = true;
-        logx::warn("[skin] regen address not found yet - applying fallbacks only");
-    }
-
+    // Keep legacy convar in sync for legacy paint kits.
     ensure_legacy();
     sync_legacy();
 
