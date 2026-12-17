@@ -68,9 +68,10 @@ constexpr uintptr_t kConVarRefDataOffset = 0x8;
 constexpr uintptr_t kConVarValueOffset   = 0x58;   // 88
 constexpr int       kForceLegacyPerPaintKit = 2;
 
-// GC never hands out item IDs >= 0xF0000000'00000000; client treats as local fallback.
-constexpr uint32_t kItemIdHigh      = 0xF0000000u;
-constexpr uint32_t kItemIdLow       = 0x10u;
+// Fallback item identity (stable, memory-only external path).
+constexpr uint64_t kItemId64        = 0xFFFFFFFFFFFFFFFFull;
+constexpr uint32_t kItemIdHigh      = 0xFFFFFFFFu;
+constexpr uint32_t kItemIdLow       = 0xFFFFFFFFu;
 constexpr uint32_t kFallbackAccount = 1u;
 
 struct RemoteCall2 {
@@ -1021,9 +1022,8 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
     g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache,
                          static_cast<uint8_t>(1));
 
-    // ItemID marks local fallback item (neverlose-style: high set, initialized true).
-    const uint64_t item_id64 = (static_cast<uint64_t>(kItemIdHigh) << 32) | static_cast<uint64_t>(kItemIdLow);
-    g_mem.write<uint64_t>(item + offsets::econ_item::m_iItemID, item_id64);
+    // ItemID marks local fallback item.
+    g_mem.write<uint64_t>(item + offsets::econ_item::m_iItemID, kItemId64);
     g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, kItemIdHigh);
     g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow,  kItemIdLow);
 
@@ -1041,11 +1041,12 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
 
     apply_attributes(item, kit, seed, wear, st);
 
-    // Mark initialized true (matches public refs) then nudge visual state.
-    g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(1));
+    // Mark dirty then nudge visual state (no remote calls).
+    g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
     refresh_visuals(weapon, kit);
-    logx::info("[skin] applied+refreshed weapon=0x%llX def=%d kit=%d",
-               static_cast<unsigned long long>(weapon), effective_def, kit);
+    logx::info("[skin] applied weapon=0x%llX def=%d kit=%d seed=%d wear=%.3f stat=%d",
+               static_cast<unsigned long long>(weapon), effective_def, kit, seed,
+               static_cast<double>(wear), stat);
 }
 
 void SkinChanger::restore_weapon(uintptr_t weapon, Applied& st) {
