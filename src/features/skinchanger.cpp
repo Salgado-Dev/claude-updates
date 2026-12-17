@@ -893,8 +893,8 @@ bool SkinChanger::attributes_healthy(uintptr_t item, const Applied& st) const {
     }
 
     // Nothing of ours is installed (no vtable / couldn't allocate / list shape odd).
-    // Keep retrying on poll cadence so we self-heal once vtable/attrs become available.
-    return false;
+    // Fallback fields + itemID were written; don't force infinite reapply loop.
+    return true;
 }
 
 bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
@@ -914,7 +914,7 @@ bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
 
     // ItemID high marks local fallback item.
     uint32_t id_high = 0;
-    if (!g_mem.read(item + offsets::econ_item::m_iItemIDHigh, id_high) || id_high != kItemIdHigh) return true;
+    if (!g_mem.read(item + offsets::econ_item::m_iItemIDHigh, id_high) || id_high == 0) return true;
 
     int32_t quality = 0;
     if (!g_mem.read(item + offsets::econ_item::m_iEntityQuality, quality) || quality != st.quality) return true;
@@ -985,8 +985,7 @@ bool SkinChanger::refresh_model(uintptr_t weapon, uintptr_t item) {
 }
 
 void SkinChanger::refresh_visuals(uintptr_t weapon, int kit) {
-    // CRASH-SAFE PATH: direct memory writes only. No CreateRemoteThread into game
-    // functions (unstable across builds / thread context).
+    // CRASH-SAFE PATH: direct memory writes only.
     const uintptr_t item = item_view(weapon);
     const bool legacy = paintkits::legacy_of(kit);
 
@@ -995,16 +994,14 @@ void SkinChanger::refresh_visuals(uintptr_t weapon, int kit) {
     if (node) {
         const uint64_t mask = legacy ? 2ull : 1ull;
         g_mem.write<uint64_t>(node + offsets::skeleton::m_modelState + offsets::model_state::m_MeshGroupMask, mask);
-        // also touch dirty mesh mask block if present
         const uintptr_t dirty = g_mem.read<uintptr_t>(node + offsets::skeleton::m_modelState + offsets::model_state::m_pDirtyModelData);
         if (dirty) {
             g_mem.write<uint64_t>(dirty + offsets::model_state::m_DirtyMeshGroupMask, mask);
         }
     }
 
-    // Nudge item view dirty so regen/engine picks it up.
+    // Keep restore flag on; avoid flipping initialized off/on repeatedly (causes drift loops).
     if (item) {
-        g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
         g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache, static_cast<uint8_t>(1));
     }
 }
@@ -1044,27 +1041,26 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
         }
     }
 
-    // Force fallback path: clear initialized + item IDs so game reads fallbacks.
-    g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
-    g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache,
-                         static_cast<uint8_t>(1));
-
+    // Write fallback fields (memory-only, crash-safe).
     g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackPaintKit, kit);
     g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackSeed, seed);
     g_mem.write<float>(weapon + offsets::econ::m_flFallbackWear, wear);
     g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackStatTrak, stat >= 0 ? stat : -1);
 
-    // Keep owner xuid stable (0 works for local fallback in most builds).
+    // Keep owner xuid stable.
     g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidLow, 0u);
     g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidHigh, 0u);
 
     g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality, quality);
+    g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache,
+                         static_cast<uint8_t>(1));
 
-    // ItemID high marks local fallback item (neverlose-style).
+    // ItemID marks local fallback item (neverlose-style: high set, initialized true).
+    const uint64_t item_id64 = (static_cast<uint64_t>(kItemIdHigh) << 32) | static_cast<uint64_t>(kItemIdLow);
+    g_mem.write<uint64_t>(item + offsets::econ_item::m_iItemID, item_id64);
     g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, kItemIdHigh);
     g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow,  kItemIdLow);
 
-    // Ensure account id is sane (some builds gate on this).
     uint32_t acct = 0;
     if (!g_mem.read(item + offsets::econ_item::m_iAccountID, acct) || acct == 0) {
         g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, kFallbackAccount);
@@ -1079,11 +1075,8 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
 
     apply_attributes(item, kit, seed, wear, st);
 
-    // Mark dirty again after attribute install so this pass is the one the
-    // regen/visual update reads.
-    g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
-
-    // Force immediate in-hand visual refresh (memory-only).
+    // Mark initialized true (matches public refs) then nudge visual state.
+    g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(1));
     refresh_visuals(weapon, kit);
     logx::info("[skin] applied+refreshed weapon=0x%llX def=%d kit=%d",
                static_cast<unsigned long long>(weapon), effective_def, kit);
