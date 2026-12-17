@@ -1,0 +1,153 @@
+{
+  "aim": {
+    "auto_fire": false,
+    "bone": 7,
+    "enabled": false,
+    "fire_tolerance": 0.699999988079071,
+    "fov": 6.0,
+    "key": 1,
+    "max_distance": 8192.0,
+    "min_health": 0.0,
+    "on_key": true,
+    "priority": 0,
+    "rcs_x": 1.0,
+    "rcs_y": 1.0,
+    "smooth": 5.0,
+    "stick_bonus": 2.5,
+    "team_check": true,
+    "visible_bonus": 1.5,
+    "visible_only": false,
+    "wall_check": true,
+    "wall_mode": 2,
+    "wallbang": false
+  },
+  "binds": {
+    "aimbot.auto_fire": 0,
+    "aimbot.enabled": 0,
+    "esp.enabled": 0,
+    "move.auto_strafe": 0,
+    "move.bunny_hop": 0,
+    "move.edge_jump": 0,
+    "ragebot.auto_fire": 0,
+    "ragebot.brockall": 0,
+    "ragebot.enabled": 0,
+    "skin.enabled": 0,
+    "trigger.enabled": 0
+  },
+  "esp": {
+    "armor_bar": true,
+    "box_corner": true,
+    "box_filled": false,
+    "box_padding": 2.0,
+    "boxes": true,
+    "color_aim": [
+      0.550000011920929,
+      0.75,
+      1.0,
+      0.8500000238418579
+    ],
+    "color_downed": [
+      0.8500000238418579,
+      0.800000011920929,
+      0.25,
+      1.0
+    ],
+    "color_enemy": [
+      1.0,
+      0.2199999988079071,
+      0.2800000011920929,
+      1.0
+    ],
+    "color_skel": [
+      1.0,
+      1.0,
+      1.0,
+      0.550000011920929
+    ],
+    "color_team": [
+      0.25,
+      0.800000011920929,
+      1.0,
+      1.0
+    ],
+    "color_visible": [
+      0.550000011920929,
+      1.0,
+      0.550000011920929,
+      1.0
+    ],
+    "damage_crosshair": true,
+    "distance": true,
+    "enabled": true,
+    "flags": true,
+    "fov_circle": true,
+    "head_dot": true,
+    "health_bar": true,
+    "health_text": false,
+    "max_distance": 8192.0,
+    "name": true,
+    "offscreen": false,
+    "skeleton": true,
+    "weapon": true
+  },
+  "misc": {
+    "auto_strafe": false,
+    "bhop_key": 32,
+    "bunny_hop": false,
+    "edge_jump": false,
+    "jump_key_hold": true,
+    "strafe_gain": 1.0
+  },
+  "rage": {
+    "auto_fire": true,
+    "brockall": {
+      "enabled": false,
+      "max_distance": 1400.0,
+      "min_damage": 105,
+      "open": true,
+      "power": 0.800000011920929
+    },
+    "enabled": false,
+    "force_safe": false,
+    "fov": 180.0,
+    "key": 5,
+    "max_distance": 8192.0,
+    "min_hitchance": 55,
+    "on_key": true,
+    "perfect_only": true,
+    "prefer_head": true,
+    "psilent": true,
+    "safe_radius": 300.0,
+    "smooth": 1.0,
+    "team_check": true,
+    "visible_only": false
+  },
+  "skin": {
+    "enabled": true,
+    "entity_quality": 3,
+    "kits": {
+      "500": 72,
+      "515": 415
+    },
+    "paint_kit": 0,
+    "seed": 0,
+    "stat_trak": -1,
+    "wear": 0.009999999776482582
+  },
+  "trigger": {
+    "delay_ms": 80.0,
+    "enabled": false,
+    "head_only": false,
+    "jitter_ms": 30.0,
+    "key": 5,
+    "max_distance": 8192.0,
+    "on_key": true,
+    "team_check": true,
+    "wall_check": true,
+    "wall_mode": 0
+  },
+  "ui": {
+    "donkey": false
+  },
+  "version": 7
+}

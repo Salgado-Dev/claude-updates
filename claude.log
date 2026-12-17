@@ -1,0 +1,189 @@
+23:05:19.144 INF claude starting, log at C:\Users\Pichau\Desktop\Desktop\CocoXixi\claude\dist\claude.log
+23:05:19.144 INF update: no source configured (update.txt or CLAUDE_UPDATE_URL)
+23:05:19.154 INF lua: autoexec loaded
+23:05:19.155 INF boot: looking for cs2.exe
+23:05:19.167 INF dumper: C:\Users\Pichau\Desktop\Desktop\CocoXixi\claude\dist\tools\cs2-dumper.exe
+23:05:19.167 INF dumper: -> C:\Users\Pichau\Desktop\Desktop\CocoXixi\claude\dist\dumps\run-20261216-230519
+23:05:23.404 INF dumper: 3 stale signature(s) in this build - the dump is complete
+23:05:23.404 INF dumper: done, exit 0
+23:05:23.444 INF cache: last good dump updated at C:\Users\Pichau\Desktop\Desktop\CocoXixi\claude\dist\dumps\last
+23:05:23.445 INF offsets[dump] build 14202  95/95 values  4 changed  0 missing
+23:05:23.445 INF   client::dwEntityList  0x27145B0 -> 0x2714590
+23:05:23.445 INF   client::dwGameEntitySystem  0x27145B0 -> 0x2714590
+23:05:23.445 INF   engine2::dwWindowHeight  0x9B42D4 -> 0x9B42DC
+23:05:23.445 INF   engine2::dwWindowWidth  0x9B42D0 -> 0x9B42D8
+23:05:23.550 INF boot: build 14202, offsets from dump
+23:05:23.550 INF boot: ready - build 14202, 95/95 offsets from dump
+23:05:23.567 INF game window 0x0000000000450D6A
+23:05:23.631 INF attached: pid 15340
+23:05:23.636 WRN game build 14202, compiled fallback is 14201 - refresh tools/output
+23:05:23.656 INF layout: stride 0x70, 13 pawns, local slot 1081
+23:05:23.656 INF local controller 0x2AB4FE2D400
+23:05:23.662 INF roster: 13 players (15 controllers) from 866 entries, stride 0x70
+23:05:23.678 INF [skin] RegenerateWeaponSkins pattern[0] matched at client+0x829E50
+23:05:23.679 INF [skin] RegenerateWeaponSkins already patched at client+0x829E50 (off 0x60)
+23:05:23.775 INF [skin] weapon_skin_force_legacy = -1 (1 always legacy, 0 never, other per paint kit)
+23:05:23.777 INF [skin] SetModel remote call disabled (crash-safe mode)
+23:05:23.780 INF [skin] applied weapon=0x2AB6F558000 def=515 kit=415 seed=0 wear=0.010 stat=-1
+23:05:23.780 INF [skin] apply weapon=0x2AB6F558000 def=515 kit=415
+23:05:23.780 INF [skin] refresh requested (memory-only, patched=1)
+23:05:25.545 INF overlay: device feature level 0xB100
+23:05:25.550 INF pak: 2012 entries from res/assets.pak (70.3 MB)
+23:05:25.561 INF overlay: created 1920x1080 at 0,0  composition=1  target=0000000000450D6A
+23:05:26.260 INF view probe: begin, base yaw -142.92
+23:05:26.294 INF overlay: interactive on
+23:05:26.639 INF view probe: dwViewAngles   applied=1 persisted=1 eye_yaw=-127.92 target=-127.92
+23:05:27.093 INF view probe: CSGOInput+508  applied=0 persisted=0 eye_yaw=-142.92 target=-127.92
+23:05:27.545 INF view probe: pawn v_angle   applied=0 persisted=0 eye_yaw=-142.92 target=-127.92
+23:05:27.609 INF view probe: done, best store = dwViewAngles
+23:05:29.093 INF [skin] reapply weapon=0x2AB6F558000 def=515 kit=415 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:29.095 INF [skin] applied weapon=0x2AB6F558000 def=515 kit=415 seed=0 wear=0.010 stat=-1
+23:05:29.095 INF [skin] refresh requested (memory-only, patched=1)
+23:05:29.187 INF [skin] reapply weapon=0x2AB6F558000 def=515 kit=415 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:29.189 INF [skin] applied weapon=0x2AB6F558000 def=515 kit=415 seed=0 wear=0.010 stat=-1
+23:05:29.190 INF [skin] refresh requested (memory-only, patched=1)
+23:05:31.194 INF config: autosaved 'default'
+23:05:32.996 INF [skin] refresh requested (memory-only, patched=1)
+23:05:33.256 INF [skin] RegenerateWeaponSkins already patched at client+0x829E50 (off 0x60)
+23:05:33.257 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.010 stat=-1
+23:05:33.257 INF [skin] apply weapon=0x2AB6F558000 def=500 kit=72
+23:05:33.257 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.652 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.655 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.000 stat=-1
+23:05:34.655 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.792 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:34.795 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.000 stat=-1
+23:05:34.795 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.807 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.809 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.011 stat=-1
+23:05:34.809 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.823 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.828 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.021 stat=-1
+23:05:34.828 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.839 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.842 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.042 stat=-1
+23:05:34.842 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.854 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.856 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.068 stat=-1
+23:05:34.856 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.869 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.872 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.100 stat=-1
+23:05:34.872 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.885 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.888 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.147 stat=-1
+23:05:34.888 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.906 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.908 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.242 stat=-1
+23:05:34.908 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.916 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.920 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.289 stat=-1
+23:05:34.921 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.932 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.934 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.353 stat=-1
+23:05:34.934 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.947 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.950 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.384 stat=-1
+23:05:34.950 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.962 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:34.966 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.395 stat=-1
+23:05:34.966 INF [skin] refresh requested (memory-only, patched=1)
+23:05:34.993 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:34.996 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.395 stat=-1
+23:05:34.996 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.009 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.015 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.389 stat=-1
+23:05:35.015 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.025 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.027 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.342 stat=-1
+23:05:35.027 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.040 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.042 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.263 stat=-1
+23:05:35.042 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.055 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.058 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.158 stat=-1
+23:05:35.058 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.070 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.073 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.068 stat=-1
+23:05:35.073 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.085 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.087 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.000 stat=-1
+23:05:35.087 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.192 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:35.196 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.000 stat=-1
+23:05:35.196 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.644 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.646 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=26 wear=0.000 stat=-1
+23:05:35.646 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.664 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:35.667 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=26 wear=0.000 stat=-1
+23:05:35.667 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.674 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:35.677 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=26 wear=0.000 stat=-1
+23:05:35.677 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.690 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:35.692 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=26 wear=0.000 stat=-1
+23:05:35.692 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.705 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:35.708 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=26 wear=0.000 stat=-1
+23:05:35.708 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.721 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.724 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=47 wear=0.000 stat=-1
+23:05:35.724 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.737 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.739 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=84 wear=0.000 stat=-1
+23:05:35.739 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.752 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.756 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=126 wear=0.000 stat=-1
+23:05:35.756 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.768 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.771 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=179 wear=0.000 stat=-1
+23:05:35.771 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.783 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.785 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=216 wear=0.000 stat=-1
+23:05:35.785 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.798 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.802 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=226 wear=0.000 stat=-1
+23:05:35.802 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.814 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:35.817 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=226 wear=0.000 stat=-1
+23:05:35.817 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.829 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:35.833 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=226 wear=0.000 stat=-1
+23:05:35.833 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.844 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.849 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=216 wear=0.000 stat=-1
+23:05:35.849 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.860 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.863 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=189 wear=0.000 stat=-1
+23:05:35.863 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.876 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.878 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=142 wear=0.000 stat=-1
+23:05:35.878 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.891 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.895 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=95 wear=0.000 stat=-1
+23:05:35.895 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.906 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.908 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=53 wear=0.000 stat=-1
+23:05:35.908 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.921 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.924 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=11 wear=0.000 stat=-1
+23:05:35.924 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.937 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=1 poll=1 drift=0 why=-
+23:05:35.942 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.000 stat=-1
+23:05:35.942 INF [skin] refresh requested (memory-only, patched=1)
+23:05:35.998 INF [skin] reapply weapon=0x2AB6F558000 def=500 kit=72 forced=1 cfg_changed=0 poll=1 drift=0 why=-
+23:05:36.002 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.000 stat=-1
+23:05:36.002 INF [skin] refresh requested (memory-only, patched=1)
+23:05:37.541 INF overlay: interactive off
+23:05:37.990 INF config: autosaved 'default'
+23:05:38.987 INF overlay: interactive on
+23:05:40.456 INF [skin] refresh requested (memory-only, patched=1)
+23:05:40.656 INF [skin] RegenerateWeaponSkins already patched at client+0x829E50 (off 0x60)
+23:05:40.659 INF [skin] applied weapon=0x2AB6F558000 def=500 kit=72 seed=0 wear=0.000 stat=-1
+23:05:40.659 INF [skin] apply weapon=0x2AB6F558000 def=500 kit=72
+23:05:40.659 INF [skin] refresh requested (memory-only, patched=1)
+23:05:41.826 INF overlay: interactive off
+23:05:44.236 INF render loop ended (running=0)
+23:05:44.248 INF game session ended (attached=1 running=0)
+23:05:44.248 INF game thread stopping
+23:05:44.276 INF claude exiting
