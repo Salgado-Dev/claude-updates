@@ -906,18 +906,12 @@ bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
     int32_t stat = 0;
     if (!g_mem.read(weapon + offsets::econ::m_nFallbackPaintKit, paint) || paint != st.kit) return true;
     if (!g_mem.read(weapon + offsets::econ::m_nFallbackSeed, seed) || seed != st.seed) return true;
-    if (!g_mem.read(weapon + offsets::econ::m_flFallbackWear, wear) || wear != st.wear) return true;
+    if (!g_mem.read(weapon + offsets::econ::m_flFallbackWear, wear)) return true;
+    if (wear < st.wear - 0.001f || wear > st.wear + 0.001f) return true;
     if (!g_mem.read(weapon + offsets::econ::m_nFallbackStatTrak, stat) ||
         stat != (st.stat >= 0 ? st.stat : -1)) {
         return true;
     }
-
-    // ItemID high marks local fallback item.
-    uint32_t id_high = 0;
-    if (!g_mem.read(item + offsets::econ_item::m_iItemIDHigh, id_high) || id_high == 0) return true;
-
-    int32_t quality = 0;
-    if (!g_mem.read(item + offsets::econ_item::m_iEntityQuality, quality) || quality != st.quality) return true;
 
     if (st.target_def != 0) {
         uint16_t def = 0;
@@ -925,7 +919,8 @@ bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
         if (static_cast<int>(def) != st.target_def) return true;
     }
 
-    return !attributes_healthy(item, st);
+    // Don't force-loop on itemID/attrs; game may own those. Fallback fields are the signal.
+    return false;
 }
 
 void SkinChanger::ensure_weapon_fns() {
