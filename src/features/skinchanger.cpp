@@ -881,41 +881,37 @@ bool SkinChanger::attributes_healthy(uintptr_t item, const Applied& st) const {
 bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
     const uintptr_t item = item_view(weapon);
     int32_t paint = 0; int32_t seed = 0; float wear = 0.f; int32_t stat = 0;
-    auto log_once = [&](const char* why, auto got, auto want) {
-        static std::chrono::steady_clock::time_point last{};
-        const auto now = std::chrono::steady_clock::now();
-        if (last.time_since_epoch().count() != 0 && now - last < std::chrono::seconds(2)) return;
-        last = now;
-        logx::warn("[skin] drift why=%s weapon=0x%llX got=%lld want=%lld",
-                   why, static_cast<unsigned long long>(weapon),
-                   static_cast<long long>(got), static_cast<long long>(want));
-    };
+    const char* why = nullptr;
+    long long got = 0, want = 0;
+    double gotf = 0.0, wantf = 0.0;
+    bool isf = false;
+
     if (!g_mem.read(weapon + offsets::econ::m_nFallbackPaintKit, paint) || paint != st.kit) {
-        log_once("paintkit", paint, st.kit); return true;
-    }
-    if (!g_mem.read(weapon + offsets::econ::m_nFallbackSeed, seed) || seed != st.seed) {
-        log_once("seed", seed, st.seed); return true;
-    }
-    if (!g_mem.read(weapon + offsets::econ::m_flFallbackWear, wear) || wear < st.wear - 0.001f || wear > st.wear + 0.001f) {
-        static std::chrono::steady_clock::time_point lastw{};
-        const auto now = std::chrono::steady_clock::now();
-        if (lastw.time_since_epoch().count() == 0 || now - lastw >= std::chrono::seconds(2)) {
-            lastw = now;
-            logx::warn("[skin] drift why=wear weapon=0x%llX got=%.4f want=%.4f",
-                       static_cast<unsigned long long>(weapon), (double)wear, (double)st.wear);
-        }
-        return true;
-    }
-    if (!g_mem.read(weapon + offsets::econ::m_nFallbackStatTrak, stat) ||
-        stat != (st.stat >= 0 ? st.stat : -1)) {
-        log_once("stattrak", stat, (st.stat >= 0 ? st.stat : -1)); return true;
-    }
-    if (st.target_def != 0) {
+        why = "paintkit"; got = paint; want = st.kit;
+    } else if (!g_mem.read(weapon + offsets::econ::m_nFallbackSeed, seed) || seed != st.seed) {
+        why = "seed"; got = seed; want = st.seed;
+    } else if (!g_mem.read(weapon + offsets::econ::m_flFallbackWear, wear) || wear < st.wear - 0.001f || wear > st.wear + 0.001f) {
+        why = "wear"; gotf = (double)wear; wantf = (double)st.wear; isf = true;
+    } else if (!g_mem.read(weapon + offsets::econ::m_nFallbackStatTrak, stat) ||
+               stat != (st.stat >= 0 ? st.stat : -1)) {
+        why = "stattrak"; got = stat; want = (st.stat >= 0 ? st.stat : -1);
+    } else if (st.target_def != 0) {
         uint16_t def = 0;
-        if (!g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, def)) { log_once("def_read", -1, st.target_def); return true; }
-        if (static_cast<int>(def) != st.target_def) { log_once("def", (int)def, st.target_def); return true; }
+        if (!g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, def) || static_cast<int>(def) != st.target_def) {
+            why = "def"; got = (long long)def; want = st.target_def;
+        }
     }
-    return false;
+
+    if (!why) return false;
+
+    static std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last.time_since_epoch().count() == 0 || now - last >= std::chrono::seconds(2)) {
+        last = now;
+        if (isf) logx::warn("[skin] drift why=%s weapon=0x%llX got=%.4f want=%.4f", why, (unsigned long long)weapon, gotf, wantf);
+        else     logx::warn("[skin] drift why=%s weapon=0x%llX got=%lld want=%lld", why, (unsigned long long)weapon, got, want);
+    }
+    return true;
 }
 
 void SkinChanger::ensure_weapon_fns() {
