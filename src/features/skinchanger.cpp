@@ -573,14 +573,22 @@ void SkinChanger::restore_patch_and_convar() {
 }
 
 void SkinChanger::flush_regen(std::chrono::steady_clock::time_point now, bool immediate) {
-    // Crash-safe: patch regen compare only. No CreateRemoteThread / no stubs.
-    (void)now;
     if (!m_regen_pending) return;
     (void)ensure_regen_patch();
+    if (m_regen == 0) { m_regen_pending = false; return; }
+    if (!immediate && (now - m_last_regen) < kRegenEvery) return;
+    m_last_regen = now;
     m_regen_pending = false;
-    if (immediate) {
-        logx::info("[skin] refresh requested (memory-only, regen_patched=%d)", m_regen_patched ? 1 : 0);
+
+    // Only on explicit user action. No per-weapon stubs.
+    if (!immediate) return;
+    if (m_warned_regen_call) return;
+    if (!g_mem.call_thread(m_regen, 0, 400)) {
+        m_warned_regen_call = true;
+        logx::warn("[skin] RegenerateWeaponSkins call failed (staying memory-only)");
+        return;
     }
+    logx::info("[skin] regen called (immediate patched=%d)", m_regen_patched ? 1 : 0);
 }
 void SkinChanger::observe_attr_vtable(uintptr_t item) {
     if (m_attr_vtable != 0) return;
@@ -1370,7 +1378,7 @@ void SkinChanger::run(const LocalPlayer& local) {
 
     const bool want_regen = changed || forced;
     if (want_regen) m_regen_pending = true;
-    // User-driven changes flush immediately so the skin shows in hand on the
-    // next frame instead of waiting out the regen cooldown.
-    flush_regen(now, want_regen);
+    // User-driven changes flush immediately (one regen call) so the skin can
+    // show in hand; if the call fails we stay memory-only.
+    flush_regen(now, forced || changed);
 }
