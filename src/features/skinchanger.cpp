@@ -572,22 +572,10 @@ void SkinChanger::restore_patch_and_convar() {
 }
 
 void SkinChanger::flush_regen(std::chrono::steady_clock::time_point now, bool immediate) {
-    if (!m_regen_pending) return;
+    // Crash-safe: patch regen compare only (memory write). No remote threads.
+    (void)now; (void)immediate;
     (void)ensure_regen_patch();
-    if (m_regen == 0) { m_regen_pending = false; return; }
-    if (!immediate && (now - m_last_regen) < kRegenEvery) return;
-    m_last_regen = now;
     m_regen_pending = false;
-
-    // Only on explicit user change. No per-weapon stubs.
-    if (!immediate) return;
-    if (m_warned_regen_call) return;
-    if (!g_mem.call_thread(m_regen, 0, 300)) {
-        m_warned_regen_call = true;
-        logx::warn("[skin] RegenerateWeaponSkins call failed (staying memory-only)");
-        return;
-    }
-    logx::info("[skin] regen called (immediate patched=%d)", m_regen_patched ? 1 : 0);
 }
 
 
