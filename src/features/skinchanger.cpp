@@ -30,6 +30,17 @@ constexpr uintptr_t kVectorData = 0x08;
 constexpr auto kPollEvery = std::chrono::milliseconds(100);
 constexpr auto kRegenEvery = std::chrono::milliseconds(80);
 
+// Direct per-weapon econ functions (internal patterns from public refs:
+// joeykoch1/neverlose, Batman123n/cs2-skin-changer). Called via remote stubs.
+constexpr const char* kPostDataUpdatePattern =
+    "48 89 5C 24 08 57 48 83 EC 20 8B DA 48 8B F9 E8 ? ? ? ? F6 C3 01 74 ? 48 8B CF E8 ? ? ? ? C6 87";
+constexpr const char* kCompositePattern =
+    "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 56 41 57 48 83 EC 20 44 0F B6 F2 48 8B F9";
+constexpr const char* kUpdateSkinPattern =
+    "40 55 56 41 57 48 8D 6C 24 ? 48 81 EC ? ? ? ? 48 8B 05 ? ? ? ? 44 0F B6 FA 48 8B F1";
+constexpr const char* kMeshGroupPattern =
+    "48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 48 8D 99 ? ? ? ? 48 8B 71";
+
 // RegenerateWeaponSkins signature and patch geometry.
 // Multiple patterns because this moves between builds.
 constexpr const char* kRegenPatterns[] = {
@@ -57,8 +68,70 @@ constexpr uintptr_t kConVarRefDataOffset = 0x8;
 constexpr uintptr_t kConVarValueOffset   = 0x58;   // 88
 constexpr int       kForceLegacyPerPaintKit = 2;
 
-constexpr uint64_t kClientsideItemId = 0xFFFFFFFFFFFFFFFFull;
-constexpr uint32_t kDreamAccountId   = 0x1337BEEFu;
+// GC never hands out item IDs >= 0xF0000000'00000000; client treats as local fallback.
+constexpr uint32_t kItemIdHigh      = 0xF0000000u;
+constexpr uint32_t kItemIdLow       = 0x10u;
+constexpr uint32_t kFallbackAccount = 1u;
+
+struct RemoteCall2 {
+    // rcx = a0, rdx = a1, call fn, ret
+    // sub rsp,28h; mov rcx,imm64; mov rdx,imm64; mov rax,imm64; call rax; add rsp,28h; ret
+    uint8_t code[64];
+    size_t size{0};
+};
+
+inline RemoteCall2 make_call2(uint64_t a0, uint64_t a1, uint64_t fn) {
+    RemoteCall2 c{};
+    uint8_t* p = c.code;
+    auto emit = [&](auto... bytes){ (( *p++ = static_cast<uint8_t>(bytes) ), ...); };
+    auto put64 = [&](uint64_t v){ for(int i=0;i<8;i++) *p++ = static_cast<uint8_t>((v>>(i*8))&0xFF); };
+    // sub rsp, 0x28
+    emit(0x48,0x83,0xEC,0x28);
+    // mov rcx, a0
+    emit(0x48,0xB9); put64(a0);
+    // mov rdx, a1
+    emit(0x48,0xBA); put64(a1);
+    // mov rax, fn
+    emit(0x48,0xB8); put64(fn);
+    // call rax
+    emit(0xFF,0xD0);
+    // add rsp, 0x28
+    emit(0x48,0x83,0xC4,0x28);
+    // ret
+    emit(0xC3);
+    c.size = static_cast<size_t>(p - c.code);
+    return c;
+}
+
+inline bool call2(uintptr_t fn, uint64_t a0, uint64_t a1, DWORD wait_ms = 250) {
+    if (!fn) return false;
+    const RemoteCall2 stub = make_call2(a0, a1, static_cast<uint64_t>(fn));
+    return g_mem.call_stub(stub.code, stub.size, wait_ms);
+}
+
+struct RemoteCall1 {
+    uint8_t code[48];
+    size_t size{0};
+};
+inline RemoteCall1 make_call1(uint64_t a0, uint64_t fn) {
+    RemoteCall1 c{};
+    uint8_t* p = c.code;
+    auto emit = [&](auto... bytes){ (( *p++ = static_cast<uint8_t>(bytes) ), ...); };
+    auto put64 = [&](uint64_t v){ for(int i=0;i<8;i++) *p++ = static_cast<uint8_t>((v>>(i*8))&0xFF); };
+    emit(0x48,0x83,0xEC,0x28);      // sub rsp,28
+    emit(0x48,0xB9); put64(a0);      // mov rcx,a0
+    emit(0x48,0xB8); put64(fn);      // mov rax,fn
+    emit(0xFF,0xD0);                 // call rax
+    emit(0x48,0x83,0xC4,0x28);       // add rsp,28
+    emit(0xC3);
+    c.size = static_cast<size_t>(p-c.code);
+    return c;
+}
+inline bool call1(uintptr_t fn, uint64_t a0, DWORD wait_ms = 250) {
+    if (!fn) return false;
+    const RemoteCall1 stub = make_call1(a0, static_cast<uint64_t>(fn));
+    return g_mem.call_stub(stub.code, stub.size, wait_ms);
+}
 
 constexpr int kKnifeDefCT = 42;
 constexpr int kKnifeDefT  = 59;
@@ -251,6 +324,15 @@ void SkinChanger::reset_process_state() {
     m_legacy_value = 0;
     m_legacy_original = 0;
     m_legacy_overridden = false;
+
+    m_weapon_fns_done = false;
+    m_fn_econ_update = 0;
+    m_fn_composite = 0;
+    m_fn_update_skin = 0;
+    m_fn_invalidate = 0;
+    m_fn_mesh_group = 0;
+    m_composite_owner_off = 0x608;
+    m_warned_weapon_fns = false;
 
     m_attr_vtable = 0;
     m_applied.clear();
@@ -830,11 +912,9 @@ bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
         return true;
     }
 
-    // ItemID high/low -1 is the reliable fallback trigger across builds.
+    // ItemID high marks local fallback item.
     uint32_t id_high = 0;
-    uint32_t id_low = 0;
-    if (!g_mem.read(item + offsets::econ_item::m_iItemIDHigh, id_high) || id_high != 0xFFFFFFFFu) return true;
-    if (!g_mem.read(item + offsets::econ_item::m_iItemIDLow,  id_low)  || id_low  != 0xFFFFFFFFu) return true;
+    if (!g_mem.read(item + offsets::econ_item::m_iItemIDHigh, id_high) || id_high != kItemIdHigh) return true;
 
     int32_t quality = 0;
     if (!g_mem.read(item + offsets::econ_item::m_iEntityQuality, quality) || quality != st.quality) return true;
@@ -846,6 +926,51 @@ bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
     }
 
     return !attributes_healthy(item, st);
+}
+
+void SkinChanger::ensure_weapon_fns() {
+    if (m_weapon_fns_done) return;
+    if (!g_client || m_client_size == 0) return;
+    m_weapon_fns_done = true;
+
+    auto find1 = [&](const char* pat, const char* name) -> uintptr_t {
+        const sig::Match hit = sig::find(g_client, m_client_size, sig::Pattern::parse(pat));
+        if (hit.ok) {
+            logx::info("[skin] %s at client+0x%llX", name,
+                       static_cast<unsigned long long>(hit.address - g_client));
+            return hit.address;
+        }
+        logx::warn("[skin] %s not found", name);
+        return 0;
+    };
+
+    m_fn_econ_update = find1(kPostDataUpdatePattern, "C_EconEntity::PostDataUpdate");
+    m_fn_composite   = find1(kCompositePattern, "composite_material");
+    m_fn_mesh_group  = find1(kMeshGroupPattern, "SetMeshGroupMask");
+
+    // update_skin can move; try direct pattern then derive from regen site.
+    m_fn_update_skin = find1(kUpdateSkinPattern, "update_skin");
+    if (!m_fn_update_skin && m_regen != 0) {
+        // regen handler pattern: ... call composite; xor edx,edx; mov rcx,rbx; call update_skin
+        // we already scanned m_regen; look for "33 D2 48 8B CB E8" nearby.
+        for (uintptr_t off = 0x20; off + 16 < 0x200; off++) {
+            uint8_t b[8]{};
+            if (!g_mem.read_raw(m_regen + off, b, sizeof(b))) continue;
+            if (b[0] == 0x33 && b[1] == 0xD2 && b[2] == 0x48 && b[3] == 0x8B && b[4] == 0xCB && b[5] == 0xE8) {
+                m_fn_update_skin = rip_target(m_regen + off + 5, 1, 5);
+                if (m_fn_update_skin) {
+                    logx::info("[skin] update_skin derived at client+0x%llX",
+                               static_cast<unsigned long long>(m_fn_update_skin - g_client));
+                }
+                break;
+            }
+        }
+    }
+
+    // composite owner offset: try to read from regen/composite usage? keep fallback 0x608.
+    // Also try common 0x5F0/0x600/0x608 by probing? not safe; keep 0x608.
+    logx::info("[skin] weapon fns: econ=%d composite=%d skin=%d mesh=%d",
+               m_fn_econ_update?1:0, m_fn_composite?1:0, m_fn_update_skin?1:0, m_fn_mesh_group?1:0);
 }
 
 bool SkinChanger::refresh_model(uintptr_t weapon, uintptr_t item) {
@@ -862,6 +987,29 @@ bool SkinChanger::refresh_model(uintptr_t weapon, uintptr_t item) {
 
     const std::vector<uint8_t> stub = build_model_stub(weapon, item, m_setmodel);
     return g_mem.call_stub(stub.data(), stub.size(), 500);
+}
+
+void SkinChanger::refresh_visuals(uintptr_t weapon, int kit) {
+    ensure_weapon_fns();
+    const uintptr_t item = item_view(weapon);
+    const bool legacy = paintkits::legacy_of(kit);
+
+    // Mesh group on scene node (legacy skins use group 2).
+    const uintptr_t node = g_mem.read<uintptr_t>(weapon + offsets::pawn::m_pGameSceneNode);
+    if (node) {
+        const uint64_t mask = legacy ? 2ull : 1ull;
+        // direct write (reliable, fast) + best-effort fn call
+        g_mem.write<uint64_t>(node + offsets::skeleton::m_modelState + offsets::model_state::m_MeshGroupMask, mask);
+        if (m_fn_mesh_group) call2(m_fn_mesh_group, static_cast<uint64_t>(node), mask, 150);
+    }
+
+    // Econ post-update + composite + skin update on the weapon entity.
+    if (m_fn_econ_update) call2(m_fn_econ_update, static_cast<uint64_t>(weapon), 1ull, 200);
+    if (m_fn_composite)   call2(m_fn_composite, static_cast<uint64_t>(weapon + m_composite_owner_off), 1ull, 200);
+    if (m_fn_update_skin) call2(m_fn_update_skin, static_cast<uint64_t>(weapon), 1ull, 200);
+
+    // Nudge item view dirty so next frame picks it up too.
+    if (item) g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
 }
 
 void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applied& st) {
@@ -894,7 +1042,7 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
             g_mem.write<uint16_t>(item + offsets::econ_item::m_iItemDefinitionIndex,
                                   static_cast<uint16_t>(target_def));
             g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality, quality);
-            g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, kDreamAccountId);
+            g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, kFallbackAccount);
             refresh_model(weapon, item);
         }
     }
@@ -902,7 +1050,7 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
     // Force fallback path: clear initialized + item IDs so game reads fallbacks.
     g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
     g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache,
-                         static_cast<uint8_t>(0));
+                         static_cast<uint8_t>(1));
 
     g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackPaintKit, kit);
     g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackSeed, seed);
@@ -915,15 +1063,14 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
 
     g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality, quality);
 
-    // ItemID high/low -1 makes the game use fallback values.
-    g_mem.write<uint64_t>(item + offsets::econ_item::m_iItemID, kClientsideItemId);
-    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, 0xFFFFFFFFu);
-    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow, 0xFFFFFFFFu);
+    // ItemID high marks local fallback item (neverlose-style).
+    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, kItemIdHigh);
+    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow,  kItemIdLow);
 
     // Ensure account id is sane (some builds gate on this).
     uint32_t acct = 0;
     if (!g_mem.read(item + offsets::econ_item::m_iAccountID, acct) || acct == 0) {
-        g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, 1u);
+        g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, kFallbackAccount);
     }
 
     st.target_def = target_def;
@@ -936,8 +1083,11 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
     apply_attributes(item, kit, seed, wear, st);
 
     // Mark dirty again after attribute install so this pass is the one the
-    // regen reads, even if the game cleared the flag during our writes.
+    // regen/visual update reads.
     g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
+
+    // Force immediate in-hand visual refresh (best effort, per-weapon).
+    refresh_visuals(weapon, kit);
 }
 
 void SkinChanger::restore_weapon(uintptr_t weapon, Applied& st) {
@@ -974,6 +1124,9 @@ void SkinChanger::restore_weapon(uintptr_t weapon, Applied& st) {
         refresh_model(weapon, item);
         st.def_swapped = false;
     }
+
+    // Push visual refresh so stock shows immediately.
+    refresh_visuals(weapon, 0);
 }
 
 void SkinChanger::run(const LocalPlayer& local) {
@@ -1050,6 +1203,9 @@ void SkinChanger::run(const LocalPlayer& local) {
     }
 
     if (!local.valid()) return;
+
+    // Resolve direct per-weapon update funcs (preferred over global regen patch).
+    ensure_weapon_fns();
 
     // Try to patch regen compare so the game rebuilds only our weapons.
     // If patch is unavailable we still apply fallbacks and call regen unpatched
@@ -1201,7 +1357,7 @@ void SkinChanger::run(const LocalPlayer& local) {
                                       static_cast<uint16_t>(target_def));
                 g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality,
                                      fallback_quality(target_def, stat));
-                g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, kDreamAccountId);
+                g_mem.write<uint32_t>(item + offsets::econ_item::m_iAccountID, kFallbackAccount);
                 refresh_model(weapon, item);
                 changed = true;
             }

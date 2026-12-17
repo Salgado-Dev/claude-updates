@@ -96,6 +96,8 @@ private:
     bool attributes_healthy(uintptr_t item, const Applied& st) const;
     bool weapon_drifted(uintptr_t weapon, const Applied& st) const;
     bool refresh_model(uintptr_t weapon, uintptr_t item);
+    void ensure_weapon_fns();
+    void refresh_visuals(uintptr_t weapon, int kit);
     void observe_attr_vtable(uintptr_t item);
 
     std::atomic<bool> m_refresh{ false };
@@ -129,6 +131,16 @@ private:
     bool      m_have_poll{ false };
 
     bool m_warned_regen_call{ false };
+
+    // Direct per-weapon econ update functions (signature-resolved).
+    bool      m_weapon_fns_done{ false };
+    uintptr_t m_fn_econ_update{ 0 };    // C_EconEntity::PostDataUpdate(this, int)
+    uintptr_t m_fn_composite{ 0 };      // composite_material(weapon+owner, bool)
+    uintptr_t m_fn_update_skin{ 0 };    // update_skin(weapon, bool)
+    uintptr_t m_fn_invalidate{ 0 };     // invalidate(item_view)
+    uintptr_t m_fn_mesh_group{ 0 };     // set_mesh_group(scene_node, uint64_t)
+    uintptr_t m_composite_owner_off{ 0x608 };
+    bool      m_warned_weapon_fns{ false };
 };
 
 inline SkinChanger g_skinchanger;
