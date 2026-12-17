@@ -881,16 +881,39 @@ bool SkinChanger::attributes_healthy(uintptr_t item, const Applied& st) const {
 bool SkinChanger::weapon_drifted(uintptr_t weapon, const Applied& st) const {
     const uintptr_t item = item_view(weapon);
     int32_t paint = 0; int32_t seed = 0; float wear = 0.f; int32_t stat = 0;
-    if (!g_mem.read(weapon + offsets::econ::m_nFallbackPaintKit, paint) || paint != st.kit) return true;
-    if (!g_mem.read(weapon + offsets::econ::m_nFallbackSeed, seed) || seed != st.seed) return true;
-    if (!g_mem.read(weapon + offsets::econ::m_flFallbackWear, wear)) return true;
-    if (wear < st.wear - 0.001f || wear > st.wear + 0.001f) return true;
+    auto log_once = [&](const char* why, auto got, auto want) {
+        static std::chrono::steady_clock::time_point last{};
+        const auto now = std::chrono::steady_clock::now();
+        if (last.time_since_epoch().count() != 0 && now - last < std::chrono::seconds(2)) return;
+        last = now;
+        logx::warn("[skin] drift why=%s weapon=0x%llX got=%lld want=%lld",
+                   why, static_cast<unsigned long long>(weapon),
+                   static_cast<long long>(got), static_cast<long long>(want));
+    };
+    if (!g_mem.read(weapon + offsets::econ::m_nFallbackPaintKit, paint) || paint != st.kit) {
+        log_once("paintkit", paint, st.kit); return true;
+    }
+    if (!g_mem.read(weapon + offsets::econ::m_nFallbackSeed, seed) || seed != st.seed) {
+        log_once("seed", seed, st.seed); return true;
+    }
+    if (!g_mem.read(weapon + offsets::econ::m_flFallbackWear, wear) || wear < st.wear - 0.001f || wear > st.wear + 0.001f) {
+        static std::chrono::steady_clock::time_point lastw{};
+        const auto now = std::chrono::steady_clock::now();
+        if (lastw.time_since_epoch().count() == 0 || now - lastw >= std::chrono::seconds(2)) {
+            lastw = now;
+            logx::warn("[skin] drift why=wear weapon=0x%llX got=%.4f want=%.4f",
+                       static_cast<unsigned long long>(weapon), (double)wear, (double)st.wear);
+        }
+        return true;
+    }
     if (!g_mem.read(weapon + offsets::econ::m_nFallbackStatTrak, stat) ||
-        stat != (st.stat >= 0 ? st.stat : -1)) return true;
+        stat != (st.stat >= 0 ? st.stat : -1)) {
+        log_once("stattrak", stat, (st.stat >= 0 ? st.stat : -1)); return true;
+    }
     if (st.target_def != 0) {
         uint16_t def = 0;
-        if (!g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, def)) return true;
-        if (static_cast<int>(def) != st.target_def) return true;
+        if (!g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, def)) { log_once("def_read", -1, st.target_def); return true; }
+        if (static_cast<int>(def) != st.target_def) { log_once("def", (int)def, st.target_def); return true; }
     }
     return false;
 }
