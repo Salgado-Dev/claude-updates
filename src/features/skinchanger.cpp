@@ -573,25 +573,10 @@ void SkinChanger::restore_patch_and_convar() {
 }
 
 void SkinChanger::flush_regen(std::chrono::steady_clock::time_point now, bool immediate) {
-    if (!m_regen_pending) return;
-    (void)ensure_regen_patch();
-    if (m_regen == 0) { m_regen_pending = false; return; }
-    if (!immediate && (now - m_last_regen) < kRegenEvery) return;
-    m_last_regen = now;
+    // Crash-safe: no code patching, no remote threads.
+    (void)now; (void)immediate;
     m_regen_pending = false;
-
-    // One-shot on explicit user action only. No per-weapon remote stubs.
-    if (!immediate) return;
-    if (m_warned_regen_call) return;
-    if (!g_mem.call_thread(m_regen, 0, 350)) {
-        m_warned_regen_call = true;
-        logx::warn("[skin] RegenerateWeaponSkins call failed (staying memory-only)");
-        return;
-    }
-    logx::info("[skin] regen called (immediate patched=%d)", m_regen_patched ? 1 : 0);
 }
-
-
 void SkinChanger::observe_attr_vtable(uintptr_t item) {
     if (m_attr_vtable != 0) return;
 
@@ -1039,24 +1024,26 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
         }
     }
 
-    // Write fallback fields (memory-only, crash-safe).
+    // Write fallback fields (memory-only). Matches the last known-working
+    // external pattern: dirty + fallback IDs + paint/seed/wear/stat.
+    g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
+    g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache,
+                         static_cast<uint8_t>(0));
+
     g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackPaintKit, kit);
     g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackSeed, seed);
     g_mem.write<float>(weapon + offsets::econ::m_flFallbackWear, wear);
     g_mem.write<int32_t>(weapon + offsets::econ::m_nFallbackStatTrak, stat >= 0 ? stat : -1);
 
-    // Keep owner xuid stable.
     g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidLow, 0u);
     g_mem.write<uint32_t>(weapon + offsets::econ::m_OriginalOwnerXuidHigh, 0u);
 
     g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality, quality);
-    g_mem.write<uint8_t>(item + offsets::econ_item::m_bRestoreCustomMaterialAfterPrecache,
-                         static_cast<uint8_t>(1));
 
-    // ItemID marks local fallback item.
+    // Stable client-side item id (-1/-1/low0) used by external skinchangers.
     g_mem.write<uint64_t>(item + offsets::econ_item::m_iItemID, kItemId64);
     g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, kItemIdHigh);
-    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow,  kItemIdLow);
+    g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow,  0u);
 
     uint32_t acct = 0;
     if (!g_mem.read(item + offsets::econ_item::m_iAccountID, acct) || acct == 0) {
@@ -1072,7 +1059,7 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
 
     apply_attributes(item, kit, seed, wear, st);
 
-    // Mark dirty then nudge visual state (no remote calls).
+    // Keep dirty for natural regen pass (no remote threads).
     g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
     refresh_visuals(weapon, kit);
     logx::info("[skin] applied weapon=0x%llX def=%d kit=%d seed=%d wear=%.3f stat=%d",
@@ -1181,9 +1168,9 @@ void SkinChanger::run(const LocalPlayer& local) {
             it = m_applied.erase(it);
         }
 
-        if (restored_any && ensure_regen_patch()) {
+        if (restored_any) {
             m_regen_pending = true;
-            flush_regen(now, true);   // patch still active here: rebuild before restoring it
+            flush_regen(now, true);
         }
 
         if (m_applied.empty()) {
@@ -1194,9 +1181,7 @@ void SkinChanger::run(const LocalPlayer& local) {
 
     if (!local.valid()) return;
 
-    // Patch regen compare (memory write only). Remote thread call is attempted
-    // only once on explicit refresh; per-weapon stubs are never called.
-    ensure_regen_patch();
+    // Memory-only, no patching, no remote threads (crash-safe).
     ensure_legacy();
     sync_legacy();
 
@@ -1347,12 +1332,8 @@ void SkinChanger::run(const LocalPlayer& local) {
                                     st.wear != wear || st.stat != stat ||
                                     st.target_def != target_def;
 
-        // External memory-only: game can overwrite anytime; force on poll/changes.
-        bool need = forced || config_changed || poll_due;
-        if (poll_due && !forced && !config_changed) {
-            // still compute drift for logging
-            (void)weapon_drifted(weapon, st);
-        }
+            bool need = forced || config_changed;
+        if (!need && poll_due) need = weapon_drifted(weapon, st);
 
         if (!need) continue;
 
