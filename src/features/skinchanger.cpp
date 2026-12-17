@@ -573,9 +573,12 @@ void SkinChanger::restore_patch_and_convar() {
 }
 
 void SkinChanger::flush_regen(std::chrono::steady_clock::time_point now, bool immediate) {
-    // Crash-safe: no code patching, no remote threads.
-    (void)now; (void)immediate;
+    // Patch compare only (no remote thread). Game picks up on natural regen.
+    (void)now;
+    if (!m_regen_pending) return;
+    (void)ensure_regen_patch();
     m_regen_pending = false;
+    if (immediate) logx::info("[skin] refresh requested (memory-only, patched=%d)", m_regen_patched ? 1 : 0);
 }
 void SkinChanger::observe_attr_vtable(uintptr_t item) {
     if (m_attr_vtable != 0) return;
@@ -1040,7 +1043,7 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
 
     g_mem.write<int32_t>(item + offsets::econ_item::m_iEntityQuality, quality);
 
-    // Stable client-side item id (-1/-1/low0) used by external skinchangers.
+    // Stable client-side item id (matches previous working external pattern).
     g_mem.write<uint64_t>(item + offsets::econ_item::m_iItemID, kItemId64);
     g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDHigh, kItemIdHigh);
     g_mem.write<uint32_t>(item + offsets::econ_item::m_iItemIDLow,  0u);
@@ -1181,7 +1184,8 @@ void SkinChanger::run(const LocalPlayer& local) {
 
     if (!local.valid()) return;
 
-    // Memory-only, no patching, no remote threads (crash-safe).
+    // Memory-only writes + safe regen compare patch (no remote threads).
+    ensure_regen_patch();
     ensure_legacy();
     sync_legacy();
 
