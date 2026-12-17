@@ -573,12 +573,14 @@ void SkinChanger::restore_patch_and_convar() {
 }
 
 void SkinChanger::flush_regen(std::chrono::steady_clock::time_point now, bool immediate) {
-    // Patch compare only (no remote thread). Game picks up on natural regen.
+    // Crash-safe: patch regen compare only. No CreateRemoteThread / no stubs.
     (void)now;
     if (!m_regen_pending) return;
     (void)ensure_regen_patch();
     m_regen_pending = false;
-    if (immediate) logx::info("[skin] refresh requested (memory-only, patched=%d)", m_regen_patched ? 1 : 0);
+    if (immediate) {
+        logx::info("[skin] refresh requested (memory-only, regen_patched=%d)", m_regen_patched ? 1 : 0);
+    }
 }
 void SkinChanger::observe_attr_vtable(uintptr_t item) {
     if (m_attr_vtable != 0) return;
@@ -1065,7 +1067,7 @@ void SkinChanger::apply_weapon(uintptr_t weapon, int target_def, int kit, Applie
     // Keep dirty for natural regen pass (no remote threads).
     g_mem.write<uint8_t>(item + offsets::econ_item::m_bInitialized, static_cast<uint8_t>(0));
     refresh_visuals(weapon, kit);
-    logx::info("[skin] applied weapon=0x%llX def=%d kit=%d seed=%d wear=%.3f stat=%d",
+    logx::info("[skin] applied weapon=0x%llX def=%d kit=%d seed=%d wear=%.3f stat=%d (memory-only)",
                static_cast<unsigned long long>(weapon), effective_def, kit, seed,
                static_cast<double>(wear), stat);
 }
@@ -1336,14 +1338,14 @@ void SkinChanger::run(const LocalPlayer& local) {
                                     st.wear != wear || st.stat != stat ||
                                     st.target_def != target_def;
 
-            bool need = forced || config_changed;
-        if (!need && poll_due) need = weapon_drifted(weapon, st);
+            const bool drift = weapon_drifted(weapon, st);
+        bool need = forced || config_changed || (poll_due && drift);
 
         if (!need) continue;
 
-        {
+        if (forced || config_changed || drift) {
             const char* why = "-";
-            if (!config_changed && !forced) {
+            if (drift) {
                 int32_t p=0,s2=0,st2=0; float w2=0.f; uint16_t d2=0;
                 if (!g_mem.read(weapon + offsets::econ::m_nFallbackPaintKit, p) || p != kit) why="paintkit";
                 else if (!g_mem.read(weapon + offsets::econ::m_nFallbackSeed, s2) || s2 != seed) why="seed";
@@ -1351,10 +1353,11 @@ void SkinChanger::run(const LocalPlayer& local) {
                 else if (!g_mem.read(weapon + offsets::econ::m_nFallbackStatTrak, st2) || st2 != (stat>=0?stat:-1)) why="stattrak";
                 else if (target_def!=0 && (!g_mem.read(item + offsets::econ_item::m_iItemDefinitionIndex, d2) || (int)d2!=target_def)) why="def";
                 else why="other";
-            }
+            } else if (forced) why = "forced";
+            else if (config_changed) why = "config";
             logx::info("[skin] reapply weapon=0x%llX def=%d kit=%d forced=%d cfg_changed=%d poll=%d drift=%d why=%s",
                        static_cast<unsigned long long>(weapon), target_def != 0 ? target_def : live_def, kit,
-                       forced ? 1 : 0, config_changed ? 1 : 0, poll_due ? 1 : 0, (need && !forced && !config_changed) ? 1 : 0, why);
+                       forced ? 1 : 0, config_changed ? 1 : 0, poll_due ? 1 : 0, drift ? 1 : 0, why);
         }
         apply_weapon(weapon, target_def, kit, st);
         changed = true;
